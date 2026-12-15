@@ -38,6 +38,10 @@ COPY requirements.txt ./requirements.txt
 # Install backend dependencies using uv
 RUN uv pip install --system --no-cache --no-deps -r requirements.txt
 
+# --no-deps skips the resolver, so verify the installed set is consistent
+# (unpinned packages like litellm can outgrow the other pins between builds)
+RUN uv pip check --system
+
 # Copy backend source
 COPY src/backend/ ./src/backend/
 

@@ -188,7 +188,7 @@ interface ParseSSEOptions {
   onToolResult?: (name: string, result: string, speaker?: string) => void
   onClientToolCall?: (sessionId: string, toolCalls: ClientToolCall[]) => void
   onError?: (error: string) => void
-  onWarning?: (warnings: TruncationWarning[]) => void
+  onWarning?: (payload: WarningPayload) => void
   onNewBlock?: (speaker?: string) => void
   onOverseerDecision?: (decision: string, cost?: CostInfo) => void
   onCost?: (cost: CostInfo) => void
@@ -318,7 +318,7 @@ async function parseSSEStream(response: Response, options: ParseSSEOptions): Pro
                 break
               case 'warning':
                 if (options.onWarning) {
-                  options.onWarning(data.warnings)
+                  options.onWarning(data)
                 }
                 break
               case 'error':
@@ -360,13 +360,19 @@ async function parseSSEStream(response: Response, options: ParseSSEOptions): Pro
 }
 
 // ---------------------------------------------------------------------------
-// Truncation warning helper
+// Warning helper — the `warning` SSE event carries either file truncation
+// details or a plain message (e.g. MCP tools skipped for this request).
 // ---------------------------------------------------------------------------
 
 interface TruncationWarning {
   filename: string
   original_chars: number
   truncated_chars: number
+}
+
+interface WarningPayload {
+  warnings?: TruncationWarning[]
+  message?: string
 }
 
 function formatTruncationWarning(warnings: TruncationWarning[]): string {
@@ -377,8 +383,18 @@ function formatTruncationWarning(warnings: TruncationWarning[]): string {
   return `File content truncated:\n${lines.join('\n')}`
 }
 
-function handleTruncationWarning(warnings: TruncationWarning[]) {
-  messageUtil.warning(formatTruncationWarning(warnings), 8000)
+function handleWarning(payload: WarningPayload) {
+  const parts: string[] = []
+  if (payload?.warnings?.length) {
+    parts.push(formatTruncationWarning(payload.warnings))
+  }
+  if (payload?.message) {
+    parts.push(payload.message)
+  }
+  if (parts.length === 0) {
+    return
+  }
+  messageUtil.warning(parts.join('\n'), 8000)
 }
 
 // ---------------------------------------------------------------------------
@@ -487,7 +503,7 @@ export async function streamChatFromBackend(options: ProviderOptions, language?:
 
     await parseSSEStream(response, {
       onText: options.onStream,
-      onWarning: handleTruncationWarning,
+      onWarning: handleWarning,
       onError: error => {
         options.errorIssue.value = error
       },
@@ -600,7 +616,7 @@ export async function streamAgentFromBackend(options: AgentOptions, language?: s
         onToolCall: options.onToolCall,
         onToolResult: options.onToolResult,
         onNewBlock: options.onNewBlock,
-        onWarning: handleTruncationWarning,
+        onWarning: handleWarning,
         onClientToolCall: (sid, toolCalls) => {
           sessionId = sid
           pendingClientCalls = toolCalls
@@ -867,7 +883,7 @@ export async function streamMultiAgentFromBackend(options: MultiAgentOptions): P
         onMessage: (content: string, speaker?: string, round?: number, cost?: CostInfo) => {
           options.onMessage?.(content, speaker, round, cost)
         },
-        onWarning: handleTruncationWarning,
+        onWarning: handleWarning,
         onToolCall: (name: string, args: any, speaker?: string) => {
           if (options.onToolCall) options.onToolCall(name, args, speaker)
         },
@@ -1096,7 +1112,21 @@ export interface McpServerInfo {
   env: Record<string, string>
   auto_connect: boolean
   status: 'connected' | 'disconnected'
+  tool_prefix: string // 'mcp_<sanitized server name>_' — owns this server's tool names
+  last_error: string | null // why the last connect attempt failed, if it did
   tools: McpToolInfo[]
+}
+
+/** Extract the backend's `detail` message from an error response body. */
+async function mcpErrorText(response: Response): Promise<string> {
+  const text = await response.text()
+  try {
+    const parsed = JSON.parse(text)
+    if (typeof parsed?.detail === 'string') return parsed.detail
+  } catch {
+    // not JSON — fall through to the raw body
+  }
+  return text.substring(0, 300)
 }
 
 export async function fetchMcpServers(): Promise<McpServerInfo[]> {
@@ -1120,19 +1150,25 @@ export async function addMcpServer(config: {
     body: JSON.stringify(config),
   })
   if (!response.ok) {
-    const text = await response.text()
-    throw new Error(`Failed to add MCP server: ${response.status} ${text.substring(0, 200)}`)
+    throw new Error(`Failed to add MCP server: ${await mcpErrorText(response)}`)
   }
   const data = await response.json()
   return data.server
 }
 
-export async function deleteMcpServer(serverId: string): Promise<void> {
+/** Deletes a server and returns its tool-name prefix, so the caller can drop
+ *  the server's tools from the enabled set — including tools of a server that
+ *  is currently disconnected and therefore reports no tool list. */
+export async function deleteMcpServer(serverId: string): Promise<string> {
   const backendUrl = getBackendUrl()
   const response = await fetch(`${backendUrl}/api/mcp/servers/${encodeURIComponent(serverId)}`, {
     method: 'DELETE',
   })
-  if (!response.ok) throw new Error(`Failed to delete MCP server: ${response.status}`)
+  if (!response.ok) {
+    throw new Error(`Failed to delete MCP server: ${await mcpErrorText(response)}`)
+  }
+  const data = await response.json()
+  return data.tool_prefix ?? ''
 }
 
 export async function connectMcpServer(serverId: string): Promise<McpToolInfo[]> {
@@ -1141,8 +1177,7 @@ export async function connectMcpServer(serverId: string): Promise<McpToolInfo[]>
     method: 'POST',
   })
   if (!response.ok) {
-    const text = await response.text()
-    throw new Error(`Failed to connect MCP server: ${response.status} ${text.substring(0, 200)}`)
+    throw new Error(`Failed to connect MCP server: ${await mcpErrorText(response)}`)
   }
   const data = await response.json()
   return data.tools ?? []
@@ -1153,5 +1188,7 @@ export async function disconnectMcpServer(serverId: string): Promise<void> {
   const response = await fetch(`${backendUrl}/api/mcp/servers/${encodeURIComponent(serverId)}/disconnect`, {
     method: 'POST',
   })
-  if (!response.ok) throw new Error(`Failed to disconnect MCP server: ${response.status}`)
+  if (!response.ok) {
+    throw new Error(`Failed to disconnect MCP server: ${await mcpErrorText(response)}`)
+  }
 }

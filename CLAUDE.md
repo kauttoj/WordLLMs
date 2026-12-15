@@ -84,6 +84,35 @@ manifest; `src/frontend/api/toolManifest.ts` caches it and asserts parity agains
 Server-side tools live in `src/backend/tools/`: `web_search`, `fetch_url`, `calculate`,
 `get_current_date`. Name conversion camelCase ↔ snake_case in `src/frontend/api/toolNames.ts`.
 
+## MCP
+
+`src/backend/mcp_integration/client_manager.py` is the only MCP client. Each connection gets a
+dedicated **owner task** that enters *and* exits the whole `AsyncExitStack` (stdio transport →
+`ClientSession` → `initialize`), because `ClientSession.__aenter__` opens an anyio task group in
+the calling task — entering in one HTTP request task and exiting in another raises
+`Attempted to exit cancel scope in a different task`. `connect()` awaits a `ready` future,
+`disconnect()` sets a `stop` event; registry mutation always happens in a `finally` so state can
+never be half-removed, and `remove_server()` deletes the config even if teardown fails.
+
+Wrapped tools are named `mcp_<sanitized server name>_<tool>` (clamped to 64 chars with a stable
+hash suffix; prefix collisions are rejected at `add_server`). The MCP `inputSchema` is passed
+through **as a dict** `args_schema` — never flattened into a Pydantic model, which loses nested
+objects, array item types and enums.
+
+`resolve_langchain_tools(names) -> (tools, missing)` never raises: an enabled tool whose server is
+gone is dropped and reported. `get_tools()` turns that into a warning string, which the SSE
+endpoints emit as `{"event": "warning", "data": {"message": …}}`. One dead MCP server must never
+make a chat request fail.
+
+MCP tools are coroutine-only `StructuredTool`s, so every `tool_node` is `async` and uses
+`await tool.ainvoke(...)`. LangGraph runs a sync node inline on the event loop
+(`RunnableCallable.ainvoke` → `self.invoke`), so a sync→async bridge is not an option — the node
+itself has to be async.
+
+Per-tool enablement is frontend state: `localStorage.enabledMcpTools` (the selection) plus
+`knownMcpTools` (every tool name ever discovered), so Connect auto-enables only genuinely new
+tools and never resurrects an opt-out. Settings → MCP is the only place to toggle them.
+
 ## Conversation history (consigliere model)
 
 Chat LLM, single agent, overseer and synthesizer are one "consigliere" persona sharing a long-term

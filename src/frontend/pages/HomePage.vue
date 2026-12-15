@@ -430,6 +430,13 @@
             <RotateCcw :size="12" class="mr-1 inline-block align-middle" />
             {{ $t('retry') }}
           </button>
+          <button
+            class="shrink-0 cursor-pointer rounded border-none bg-warning/20 px-2 py-0.5 text-xs text-warning hover:bg-warning/30"
+            :title="$t('dismissIncompleteHint')"
+            @click="incompleteResponse = false"
+          >
+            {{ $t('dismiss') }}
+          </button>
         </div>
         <div
           class="flex min-w-12 flex-1 min-h-0 flex-col gap-1 rounded-md border border-border bg-surface p-2 focus-within:border-accent"
@@ -586,6 +593,7 @@ import {
   type QuickActionSlot,
   type SystemPromptPreset,
 } from '@/utils/constant'
+import { getDocumentThreadId, setDocumentThreadId } from '@/utils/documentSettings'
 import { localStorageKey } from '@/utils/enum'
 import { GeneralToolName } from '@/utils/generalTools'
 import { renderMarkdown } from '@/utils/markdown'
@@ -654,10 +662,15 @@ function loadEnabledGeneralTools(): GeneralToolName[] {
 
 function loadEnabledMcpTools(): string[] {
   const stored = localStorage.getItem('enabledMcpTools')
-  if (stored) {
-    try { return JSON.parse(stored) } catch { return [] }
+  if (!stored) return []
+  try {
+    const parsed = JSON.parse(stored)
+    // Corrupt/legacy shapes must not poison every subsequent request.
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((name: unknown): name is string => typeof name === 'string' && name.length > 0)
+  } catch {
+    return []
   }
-  return []
 }
 
 // Reload settings when returning from Settings (keep-alive reactivation)
@@ -758,7 +771,10 @@ const messagesContainer = ref<HTMLElement>()
 const inputTextarea = ref<HTMLTextAreaElement>()
 const inputAreaContainer = ref<HTMLDivElement>()
 const abortController = ref<AbortController | null>(null)
-const threadId = useStorage(localStorageKey.threadId, uuidv4())
+// Scoped to the open Word document itself (Office.context.document.settings), not
+// localStorage — separate document windows share one localStorage origin, so a
+// localStorage-backed pointer would leak the active conversation between documents.
+const threadId = ref(getDocumentThreadId() ?? uuidv4())
 const editingMessageIndex = ref<number | null>(null)
 const editText = ref('')
 let editTextareaEl: HTMLTextAreaElement | null = null
@@ -1154,6 +1170,7 @@ async function startNewChat() {
   currentBotMessageIndex.value = null
   agentResponseMessageIndex.value = null
   threadId.value = uuidv4()
+  void setDocumentThreadId(threadId.value)
   incompleteResponse.value = false
   contextStats.value = { chars: 0, tokens: 0 }
   liveCharsDelta.value = 0
@@ -1231,6 +1248,25 @@ function stopDrag() {
   document.removeEventListener('touchend', stopDrag)
 }
 
+/**
+ * Put a failed send's text and attachments back into the composer. A send must
+ * never destroy what the user typed — whatever the failure was (backend down,
+ * unusable MCP tool, bad config), the message has to remain sendable.
+ *
+ * Attachments are restored as refs only: they were already uploaded, so no
+ * re-upload happens. Skipped if the user started typing something new in the
+ * meantime — their newer text wins.
+ */
+async function restoreDraft(text: string, attachments: { id: string; filename: string }[]) {
+  if (!text || userInput.value.trim()) return
+  userInput.value = text
+  if (attachments.length > 0 && pendingAttachments.value.length === 0) {
+    pendingAttachments.value = attachments.map(a => ({ id: a.id, filename: a.filename }))
+  }
+  await nextTick()
+  adjustTextareaHeight()
+}
+
 async function sendMessage() {
   if (!userInput.value.trim() || loading.value || incompleteResponse.value) return
   if (!checkApiKey()) return
@@ -1241,12 +1277,16 @@ async function sendMessage() {
   loading.value = true
   abortController.value = new AbortController()
 
+  // Kept outside the try so the catch block can put the draft back.
+  let messageAttachments: { id: string; filename: string }[] = []
+  let draftText = ''
+  const historyLenBeforeSend = history.value.length
+
   try {
     // Upload any not-yet-uploaded attachments first — base64 crosses the wire
     // exactly once, here. Everything downstream (map, thread records, request
     // bodies) only ever carries {id, filename}. On failure: abort the send and
     // keep the typed message + pending attachments intact so the user can retry.
-    let messageAttachments: { id: string; filename: string }[] = []
     if (pendingAttachments.value.length > 0) {
       try {
         const toUpload = pendingAttachments.value.filter((a): a is { filename: string; data: string } => 'data' in a)
@@ -1271,6 +1311,7 @@ async function sendMessage() {
     if (!loading.value) return
 
     const userMessage = userInput.value.trim()
+    draftText = userMessage
     userInput.value = ''
     pendingAttachments.value = []
 
@@ -1300,10 +1341,25 @@ async function sendMessage() {
 
     scrollToBottom()
 
-    await processChat(fullMessage, undefined, messageAttachments.length ? messageAttachments : undefined)
+    const ok = await processChat(
+      fullMessage,
+      undefined,
+      messageAttachments.length ? messageAttachments : undefined,
+    )
+    // The turn failed and the user bubble was rolled back (nothing reached the
+    // backend) — put the draft back so the user never loses what they typed.
+    // If the bubble survived, the turn did reach the backend and Retry is the
+    // correct affordance; restoring here would duplicate the message.
+    if (!ok && history.value.length <= historyLenBeforeSend) {
+      await restoreDraft(draftText, messageAttachments)
+    }
   } catch (error: any) {
     if (error.name === 'AbortError') {
-      rollbackUnstoredUserMessage()
+      // Stopped before anything was stored: the bubble goes away, so the text
+      // has to come back to the composer rather than vanish entirely.
+      if (rollbackUnstoredUserMessage()) {
+        await restoreDraft(draftText, messageAttachments)
+      }
       messageUtil.info(t('generationStop'))
       await saveConversationToThread()
       refreshContextStats()
@@ -1312,6 +1368,8 @@ async function sendMessage() {
       messageUtil.error(t('failedToResponse'))
       if (!rollbackUnstoredUserMessage()) {
         incompleteResponse.value = true
+      } else {
+        await restoreDraft(draftText, messageAttachments)
       }
       await saveConversationToThread()
     }
@@ -1322,11 +1380,15 @@ async function sendMessage() {
   }
 }
 
+/**
+ * Runs one turn. Returns false when the turn failed, so the caller can decide
+ * whether to put the user's draft back in the composer (see sendMessage).
+ */
 async function processChat(
   userMessage: HumanMessage,
   systemMessage?: string,
   attachments?: { id: string; filename: string }[],
-) {
+): Promise<boolean> {
   const settings = settingForm.value
   const { replyLanguage: lang, api: provider } = settings
 
@@ -1432,7 +1494,8 @@ async function processChat(
   const currentConfig = providerConfigs[provider]
   if (!currentConfig) {
     messageUtil.error(t('notSupportedProvider'))
-    return
+    history.value.pop() // Remove the user message we just added
+    return false
   }
 
   // Validate that a model is selected (lmstudio auto-detects its model)
@@ -1440,7 +1503,7 @@ async function processChat(
     messageUtil.error('No model selected. Please select a model in Settings.')
     loading.value = false
     history.value.pop() // Remove the user message we just added
-    return
+    return false
   }
 
   // For agent mode, don't create response message yet (tool calls come first)
@@ -1504,7 +1567,7 @@ async function processChat(
       messageUtil.error('Multi-agent configuration not found. Please configure models in Settings → Multi-Agent.')
       loading.value = false
       history.value.pop() // Remove the user message we just added
-      return
+      return false
     }
 
     // Use the dropdown selection, capped by how many experts are actually configured
@@ -1519,7 +1582,7 @@ async function processChat(
         )
         loading.value = false
         history.value.pop()
-        return
+        return false
       }
     }
 
@@ -1528,7 +1591,7 @@ async function processChat(
       messageUtil.error('Overseer has no model configured. Please set models in Settings → Multi-Agent.')
       loading.value = false
       history.value.pop()
-      return
+      return false
     }
 
     // Build expert configs from multiAgentConfig (only the selected count)
@@ -1763,13 +1826,14 @@ async function processChat(
       incompleteResponse.value = true
     }
     await saveConversationToThread()
-    return
+    return false
   }
 
   await saveConversationToThread()
   refreshContextStats()
 
   scrollToBottom()
+  return true
   } finally {
     activeStreams.value--
   }
@@ -1952,6 +2016,7 @@ async function forkFromMessage(index: number) {
   messageCostMap.value = forkedCosts
   messageTurnMap.value = forkedTurns
   threadId.value = newThreadId
+  void setDocumentThreadId(newThreadId)
   incompleteResponse.value = false
 
   // Return fork-point message to input box for re-editing. Refs stay refs —
@@ -2007,10 +2072,17 @@ async function retryLastMessage() {
   loading.value = true
   abortController.value = new AbortController()
   try {
-    await processChat(userMessage, undefined, savedAttachments)
+    // A retry that fails again must not swallow the message: history was already
+    // truncated, so if the bubble is rolled back the text lives nowhere else.
+    const ok = await processChat(userMessage, undefined, savedAttachments)
+    if (!ok && history.value.length <= lastHumanIndex) {
+      await restoreDraft(originalText, savedAttachments ?? [])
+    }
   } catch (error: any) {
     if (error.name === 'AbortError') {
-      rollbackUnstoredUserMessage()
+      if (rollbackUnstoredUserMessage()) {
+        await restoreDraft(originalText, savedAttachments ?? [])
+      }
       messageUtil.info(t('generationStop'))
       await saveConversationToThread()
       refreshContextStats()
@@ -2019,6 +2091,8 @@ async function retryLastMessage() {
       messageUtil.error(t('failedToResponse'))
       if (!rollbackUnstoredUserMessage()) {
         incompleteResponse.value = true
+      } else {
+        await restoreDraft(originalText, savedAttachments ?? [])
       }
       await saveConversationToThread()
     }
@@ -2449,6 +2523,7 @@ async function loadThreadHistory(targetThreadId: string) {
 
 async function handleSelectThread(newThreadId: string) {
   threadId.value = newThreadId
+  void setDocumentThreadId(newThreadId)
   showCheckpoints.value = false
   await loadThreadHistory(newThreadId)
 }

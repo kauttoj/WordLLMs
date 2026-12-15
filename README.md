@@ -361,8 +361,11 @@ The Python backend acts as an MCP client. When you add a server, the backend spa
 
 3. Click **Add Server**
 4. Click **Connect** — the backend will start the server and discover its tools
-5. Discovered tools appear with checkboxes — all enabled by default
-6. Toggle individual tools on/off as needed
+5. Discovered tools appear with checkboxes — newly discovered tools are enabled by default
+6. Toggle individual tools on/off as needed, or use **Enable all** / **Disable all** per server
+
+Your per-tool choices persist. Disconnecting and reconnecting a server, or restarting the app,
+never re-enables a tool you switched off — only tools seen for the first time are auto-enabled.
 
 #### Example: Mendeley Academic Papers
 
@@ -372,7 +375,7 @@ The Python backend acts as an MCP client. When you add a server, the backend spa
 
 1. Install the Mendeley MCP server:
 ```bash
-pip install mendeley-mcp
+pip install "mendeley-mcp>=0.8"
 
 ```
 
@@ -418,10 +421,12 @@ MCP is an open ecosystem. You can find servers for various services:
 
 #### Troubleshooting MCP
 
-* **Connection fails**: Make sure the server command is installed and accessible from your terminal. Try running the command manually first.
+* **Connection fails**: Make sure the server command is installed and accessible from your terminal. Try running the command manually first. The real spawn/handshake error is shown in the MCP tab under the server, and the server stays in the list so you can fix or delete it.
 * **No tools discovered**: The server may require authentication or configuration via environment variables. Check the server's documentation.
 * **Tool execution errors**: Errors from MCP tools are shown directly in the agent's response. Check the backend console for detailed logs (lines prefixed with `[MCP]`).
 * **Server disconnects**: If a server process dies, the next tool call will fail with an error. Click **Connect** again in Settings to restart it.
+* **A broken server never blocks chatting**: enabled tools whose server is disconnected or deleted are skipped for that request and reported as a warning — the message still goes through. Settings > MCP lists them under **Enabled tools from unavailable servers**, where you can remove them individually or all at once.
+* **A failed send never loses your text**: if a request fails before it reaches the backend, the message (and its attachments) is put back in the composer so you can retry or edit it.
 
 ## Architecture
 

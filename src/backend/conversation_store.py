@@ -21,6 +21,7 @@ Persistence:
 import json
 import os
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -199,6 +200,20 @@ class ConversationStore:
         self._db_path = db_path
         self._conn: sqlite3.Connection | None = None
         self._open_database(db_path)
+        # Per-conversation locks guard turn_counter/entries mutation below. Two documents
+        # can end up driving the same conversation_id concurrently (e.g. a user opens the
+        # same thread in two Word documents); this keeps that from corrupting the turn
+        # counter or interleaving entry writes.
+        self._conversation_locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
+
+    def _lock_for(self, conversation_id: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._conversation_locks.get(conversation_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._conversation_locks[conversation_id] = lock
+            return lock
 
     # --- Database lifecycle ---
 
@@ -381,49 +396,53 @@ class ConversationStore:
         return self._conversations[conversation_id]
 
     def start_turn(self, conversation_id: str) -> int:
-        conv = self.get_or_create(conversation_id)
-        conv.turn_counter += 1
-        self._db_upsert_conversation(conversation_id, conv)
-        return conv.turn_counter
+        with self._lock_for(conversation_id):
+            conv = self.get_or_create(conversation_id)
+            conv.turn_counter += 1
+            self._db_upsert_conversation(conversation_id, conv)
+            return conv.turn_counter
 
     def add_user_message(
         self, conversation_id: str, turn: int, message: HumanMessage, mode: str,
     ) -> None:
-        conv = self.get_or_create(conversation_id)
-        conv.entries.append(ConversationEntry(
-            turn=turn, persona="user", mode=mode,
-            message=message, visibility="public",
-        ))
-        self._db_insert_entry(conversation_id, turn, "user", mode, message, "public")
+        with self._lock_for(conversation_id):
+            conv = self.get_or_create(conversation_id)
+            conv.entries.append(ConversationEntry(
+                turn=turn, persona="user", mode=mode,
+                message=message, visibility="public",
+            ))
+            self._db_insert_entry(conversation_id, turn, "user", mode, message, "public")
 
     def add_public_response(
         self, conversation_id: str, turn: int, persona: str, mode: str,
         message: AIMessage,
     ) -> None:
-        conv = self.get_or_create(conversation_id)
-        conv.entries.append(ConversationEntry(
-            turn=turn, persona=persona, mode=mode,
-            message=message, visibility="public",
-        ))
-        self._db_insert_entry(conversation_id, turn, persona, mode, message, "public")
-        # Update context stats for ALL entries in this turn (user + tools + response)
-        turn_entries = [e for e in conv.entries if e.turn == turn]
-        conv.total_chars += sum(_count_msg_chars(e.message) for e in turn_entries)
-        conv.total_tokens += sum(_count_msg_tokens(e.message) for e in turn_entries)
-        self._db_upsert_conversation(conversation_id, conv)
+        with self._lock_for(conversation_id):
+            conv = self.get_or_create(conversation_id)
+            conv.entries.append(ConversationEntry(
+                turn=turn, persona=persona, mode=mode,
+                message=message, visibility="public",
+            ))
+            self._db_insert_entry(conversation_id, turn, persona, mode, message, "public")
+            # Update context stats for ALL entries in this turn (user + tools + response)
+            turn_entries = [e for e in conv.entries if e.turn == turn]
+            conv.total_chars += sum(_count_msg_chars(e.message) for e in turn_entries)
+            conv.total_tokens += sum(_count_msg_tokens(e.message) for e in turn_entries)
+            self._db_upsert_conversation(conversation_id, conv)
 
     def add_consigliere_messages(
         self, conversation_id: str, turn: int, persona: str, mode: str,
         messages: list[BaseMessage],
     ) -> None:
         """Store consigliere tool interactions (AIMessage+tool_calls, ToolMessage)."""
-        conv = self.get_or_create(conversation_id)
-        for msg in messages:
-            conv.entries.append(ConversationEntry(
-                turn=turn, persona=persona, mode=mode,
-                message=msg, visibility="consigliere",
-            ))
-            self._db_insert_entry(conversation_id, turn, persona, mode, msg, "consigliere")
+        with self._lock_for(conversation_id):
+            conv = self.get_or_create(conversation_id)
+            for msg in messages:
+                conv.entries.append(ConversationEntry(
+                    turn=turn, persona=persona, mode=mode,
+                    message=msg, visibility="consigliere",
+                ))
+                self._db_insert_entry(conversation_id, turn, persona, mode, msg, "consigliere")
 
     def get_history_for_consigliere(self, conversation_id: str) -> list[BaseMessage]:
         """Full consigliere history: public messages + consigliere tool interactions.

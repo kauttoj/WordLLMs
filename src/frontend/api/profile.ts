@@ -20,6 +20,8 @@
 
 import { ref } from 'vue'
 
+import { clearDocumentThreadId } from '@/utils/documentSettings'
+
 import { getBackendUrl } from './backend'
 
 // Keys that travel with the profile (settings.json)
@@ -59,7 +61,7 @@ const PROFILE_SETTING_KEYS = new Set<string>([
   'togetheraiAPIKey', 'togetheraiReasoningEffort', 'togetheraiTemperature', 'togetheraiMaxContextTokens',
   'togetheraiModel', 'togetheraiCustomModel', 'togetheraiCustomModels',
   // Tool prefs + MCP + multiagent + proxy
-  'enabledWordTools', 'enabledGeneralTools', 'enabledMcpTools',
+  'enabledWordTools', 'enabledGeneralTools', 'enabledMcpTools', 'knownMcpTools',
   'multiAgentConfig',
   'enableProxy', 'proxy',
 ])
@@ -70,7 +72,7 @@ const JSON_ENCODED_KEYS = new Set<string>([
   'customModels', 'anthropicCustomModels', 'azureCustomModels',
   'geminiCustomModels', 'ollamaCustomModels', 'groqCustomModels',
   'lmstudioCustomModels', 'togetheraiCustomModels',
-  'enabledWordTools', 'enabledGeneralTools', 'enabledMcpTools',
+  'enabledWordTools', 'enabledGeneralTools', 'enabledMcpTools', 'knownMcpTools',
   'multiAgentConfig', 'quickActionSlots', 'systemPromptPresets',
 ])
 
@@ -245,8 +247,11 @@ export async function switchProfile(newPath: string): Promise<void> {
     const data = await res.json().catch(() => ({ detail: `${res.status}` }))
     throw new Error(data.detail || `Switch failed: ${res.status}`)
   }
-  // Clear thread pointer — it referenced the OLD profile's DB.
+  // Clear thread pointer — it referenced the OLD profile's DB. The active pointer now
+  // lives in the document itself (documentSettings.ts), not localStorage, but the legacy
+  // key is still cleared too since getDocumentThreadId() falls back to it.
   rawRemoveItem('threadId')
+  await clearDocumentThreadId().catch(() => {})
   // Reload so every Vue component reinitializes from the new localStorage.
   window.location.reload()
 }

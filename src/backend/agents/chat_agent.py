@@ -140,13 +140,18 @@ def agent_node(state: AgentState, config):
 
     return {"messages": [response]}
 
-def tool_node(state: AgentState, config):
+async def tool_node(state: AgentState, config):
     """Handles ALL tool calls from the last AI message.
 
     Server tools execute inline. Client tools interrupt for frontend
     execution via Office.js. Multiple sequential interrupt() calls are
     supported by LangGraph -- each Command(resume=value) continues from
     the last interrupt point.
+
+    Async on purpose: MCP tools are coroutine-only StructuredTools, and a sync
+    node would both raise NotImplementedError on .invoke() and run inline on
+    the event loop (LangGraph calls sync nodes directly from ainvoke), so no
+    sync-to-async bridge is possible here.
     """
     server_tools = config["configurable"].get("server_tools", [])
     server_tool_map = {t.name: t for t in server_tools}
@@ -170,7 +175,7 @@ def tool_node(state: AgentState, config):
             print(f"[Graph:Tools]   Server Tool: {tc['name']}")
             tool = server_tool_map[tc["name"]]
             try:
-                res = tool.invoke(tc["args"])
+                res = await tool.ainvoke(tc["args"])
                 print(f"[Graph:Tools]   Result: {str(res)[:100]}...")
                 results.append(ToolMessage(tool_call_id=tc["id"], content=str(res)))
             except Exception as e:

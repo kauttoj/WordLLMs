@@ -537,11 +537,14 @@ def _get_synthesizer_context(messages: List[BaseMessage]) -> tuple[List[BaseMess
 
 # -- Shared Tools Nodes --
 
-def tool_node(state: MultiAgentState, config):
+async def tool_node(state: MultiAgentState, config):
     """Handles ALL tool calls from the last AI message.
 
     Server tools execute inline. Client tools interrupt for frontend
     execution via Office.js.
+
+    Async on purpose: MCP tools are coroutine-only StructuredTools and cannot
+    be driven from a sync node (see chat_agent.tool_node).
     """
     last_msg = state["messages"][-1]
 
@@ -561,7 +564,7 @@ def tool_node(state: MultiAgentState, config):
         if tc["name"] in server_tool_map:
             print(f"[MultiAgent:Tools]   Server Tool: {tc['name']}")
             try:
-                res = server_tool_map[tc["name"]].invoke(tc["args"])
+                res = await server_tool_map[tc["name"]].ainvoke(tc["args"])
                 print(f"[MultiAgent:Tools]   Result: {str(res)[:100]}...")
                 results.append(ToolMessage(tool_call_id=tc["id"], content=str(res)))
             except Exception as e:
@@ -821,7 +824,7 @@ async def _run_single_expert_async(
                 if tc["name"] in server_tool_map:
                     # Server tool: execute inline
                     try:
-                        res = server_tool_map[tc["name"]].invoke(tc["args"])
+                        res = await server_tool_map[tc["name"]].ainvoke(tc["args"])
                         result_str = str(res)
                     except Exception as e:
                         result_str = f"Error: {str(e)}"

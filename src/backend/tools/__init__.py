@@ -45,28 +45,42 @@ def _build_server_tools(tavily_api_key: str | None = None) -> dict:
 
 
 def get_tools(tool_names: list[str], tavily_api_key: str | None = None,
-              mcp_manager: "Any | None" = None) -> tuple[list, list]:
+              mcp_manager: "Any | None" = None) -> tuple[list, list, list[str]]:
     """Get tool instances by name, separated by execution location.
 
     MCP tools (names starting with 'mcp_') are resolved via the MCPClientManager
-    and treated as server-side tools.
+    and treated as server-side tools. An MCP tool whose server is down or has
+    been deleted is *skipped and reported*, never fatal: those names live in the
+    browser's localStorage, so raising here would make every subsequent request
+    fail until the user hand-edited storage. Unknown non-MCP names still raise —
+    that is a code bug, not user state.
 
     Returns:
-        (server_tools, client_tools) — server tools run in Python,
-        client tools are schema-only stubs executed via frontend RPC.
+        (server_tools, client_tools, warnings) — server tools run in Python,
+        client tools are schema-only stubs executed via frontend RPC, warnings
+        are human-readable strings the caller should surface to the user.
     """
     # Only create the Tavily tool if web_search is actually requested
     need_web_search = "web_search" in tool_names
     all_server = _build_server_tools(tavily_api_key) if need_web_search else dict(SERVER_TOOLS)
     server = []
     client = []
+    warnings: list[str] = []
+    mcp_names = [n for n in tool_names if n.startswith("mcp_")]
+    if mcp_names:
+        if not mcp_manager:
+            raise ValueError("MCP tools requested but no MCP manager available")
+        resolved, missing = mcp_manager.resolve_langchain_tools(mcp_names)
+        server.extend(resolved)
+        if missing:
+            warnings.append(
+                "MCP tool(s) unavailable and skipped for this request (server not "
+                f"connected or removed): {', '.join(missing)}"
+            )
+            print(f"[tools] Skipping unavailable MCP tool(s): {', '.join(missing)}")
     for name in tool_names:
         if name.startswith("mcp_"):
-            # MCP tool — resolve via manager
-            if not mcp_manager:
-                raise ValueError(f"MCP tool '{name}' requested but no MCP manager available")
-            mcp_tools = mcp_manager.get_langchain_tools([name])
-            server.extend(mcp_tools)
+            continue  # handled above
         elif name in all_server:
             server.append(all_server[name])
         elif name in CLIENT_TOOLS:
@@ -76,7 +90,7 @@ def get_tools(tool_names: list[str], tavily_api_key: str | None = None,
             continue
         else:
             raise ValueError(f"Unknown tool: {name}. Available: {list({**all_server, **CLIENT_TOOLS}.keys())}")
-    return server, client
+    return server, client, warnings
 
 
 __all__ = [

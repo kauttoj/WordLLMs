@@ -43,3 +43,4 @@ docker_ohjeita.txt
 /test
 yarn.lock
 TOOLS_UPDATE_PATCH_PLAN.md
+docx_to_md_app.py

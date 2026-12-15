@@ -291,7 +291,9 @@ async def agent_completion(request: AgentRequest):
 
             if not request.tools:
                 raise ValueError("No tools provided — frontend must send the active tool list")
-            server_tools, client_tools = get_tools(request.tools, tavily_api_key=request.tavily_api_key, mcp_manager=mcp_manager)
+            server_tools, client_tools, tool_warnings = get_tools(request.tools, tavily_api_key=request.tavily_api_key, mcp_manager=mcp_manager)
+            for warning in tool_warnings:
+                yield {"event": "warning", "data": json.dumps({"message": warning})}
 
             async for event in stream_agent(
                 model=model,
@@ -335,7 +337,9 @@ async def agent_continue(request: AgentContinueRequest):
             # Use the same filtered tool list as the original /api/agent call
             if not request.tools:
                 raise ValueError("No tools in continue request — frontend must send the original tool list")
-            server_tools, client_tools = get_tools(request.tools, tavily_api_key=request.tavily_api_key, mcp_manager=mcp_manager)
+            # Unavailable MCP tools are logged by get_tools; no warning event here,
+            # the initial /api/agent call already told the user about them.
+            server_tools, client_tools, _ = get_tools(request.tools, tavily_api_key=request.tavily_api_key, mcp_manager=mcp_manager)
 
             async for event in resume_agent(
                 model=model,
@@ -432,8 +436,11 @@ async def multiagent_completion(request: MultiAgentRequest):
             expert_names = [n for n in request.tools
                             if n not in CLIENT_TOOLS
                             or CLIENT_TOOL_CATEGORY[n] != "write"]
-            expert_server_tools, expert_client_tools = get_tools(expert_names, tavily_api_key=request.tavily_api_key, mcp_manager=mcp_manager)
-            supervisor_server_tools, supervisor_client_tools = get_tools(supervisor_names, tavily_api_key=request.tavily_api_key, mcp_manager=mcp_manager)
+            expert_server_tools, expert_client_tools, _ = get_tools(expert_names, tavily_api_key=request.tavily_api_key, mcp_manager=mcp_manager)
+            supervisor_server_tools, supervisor_client_tools, tool_warnings = get_tools(supervisor_names, tavily_api_key=request.tavily_api_key, mcp_manager=mcp_manager)
+            # supervisor_names is a superset of expert_names, so its warnings cover both.
+            for warning in tool_warnings:
+                yield {"event": "warning", "data": json.dumps({"message": warning})}
 
             # 5. Start the LangGraph Multi-Agent Stream
             async for event in stream_multiagent(
@@ -490,6 +497,18 @@ async def multiagent_continue(request: MultiAgentContinueRequest):
 
 
 # --- MCP Server Management Endpoints ---
+#
+# Every handler funnels failures through _mcp_error so the frontend gets the
+# real message in `detail` with a meaningful status, instead of an unhandled
+# exception rendering as an opaque 500 traceback.
+
+def _mcp_error(e: Exception) -> HTTPException:
+    """Map an MCP manager failure to an HTTP error carrying the real message."""
+    if isinstance(e, HTTPException):
+        return e
+    status = 404 if "not found" in str(e).lower() else 400 if isinstance(e, ValueError) else 502
+    return HTTPException(status_code=status, detail=f"{type(e).__name__}: {e}")
+
 
 @app.get("/api/mcp/servers")
 async def list_mcp_servers():
@@ -500,53 +519,75 @@ async def list_mcp_servers():
 @app.post("/api/mcp/servers")
 async def add_mcp_server(request: MCPServerAddRequest):
     """Add a new MCP server configuration."""
-    cfg = mcp_manager.add_server(
-        name=request.name,
-        command=request.command,
-        args=request.args,
-        env=request.env,
-    )
+    try:
+        cfg = mcp_manager.add_server(
+            name=request.name,
+            command=request.command,
+            args=request.args,
+            env=request.env,
+        )
+    except Exception as e:
+        raise _mcp_error(e)
     return {"server": {**cfg.__dict__, "status": "disconnected", "tools": []}}
 
 
 @app.put("/api/mcp/servers/{server_id}")
 async def update_mcp_server(server_id: str, request: MCPServerUpdateRequest):
     """Update an existing MCP server configuration."""
-    cfg = mcp_manager.update_server(
-        server_id,
-        name=request.name,
-        command=request.command,
-        args=request.args,
-        env=request.env,
-    )
+    try:
+        cfg = mcp_manager.update_server(
+            server_id,
+            name=request.name,
+            command=request.command,
+            args=request.args,
+            env=request.env,
+        )
+    except Exception as e:
+        raise _mcp_error(e)
     return {"server": {**cfg.__dict__, "status": "connected" if mcp_manager.is_connected(server_id) else "disconnected"}}
 
 
 @app.delete("/api/mcp/servers/{server_id}")
 async def delete_mcp_server(server_id: str):
-    """Remove an MCP server configuration (disconnects if connected)."""
-    await mcp_manager.remove_server(server_id)
-    return {"ok": True}
+    """Remove an MCP server configuration (disconnects if connected).
+
+    Returns the server's tool-name prefix so the frontend can drop its tools
+    from the enabled set without re-implementing the name sanitizer.
+    """
+    try:
+        tool_prefix = await mcp_manager.remove_server(server_id)
+    except Exception as e:
+        raise _mcp_error(e)
+    return {"ok": True, "tool_prefix": tool_prefix}
 
 
 @app.post("/api/mcp/servers/{server_id}/connect")
 async def connect_mcp_server(server_id: str):
     """Connect to an MCP server and discover its tools."""
-    tools = await mcp_manager.connect(server_id)
+    try:
+        tools = await mcp_manager.connect(server_id)
+    except Exception as e:
+        raise _mcp_error(e)
     return {"tools": tools}
 
 
 @app.post("/api/mcp/servers/{server_id}/disconnect")
 async def disconnect_mcp_server(server_id: str):
     """Disconnect from an MCP server."""
-    await mcp_manager.disconnect(server_id)
+    try:
+        await mcp_manager.disconnect(server_id)
+    except Exception as e:
+        raise _mcp_error(e)
     return {"ok": True}
 
 
 @app.get("/api/mcp/servers/{server_id}/tools")
 async def list_mcp_server_tools(server_id: str):
     """List tools discovered from a connected MCP server."""
-    tools = mcp_manager.get_server_tools(server_id)
+    try:
+        tools = mcp_manager.get_server_tools(server_id)
+    except Exception as e:
+        raise _mcp_error(e)
     return {"tools": tools}
 
 

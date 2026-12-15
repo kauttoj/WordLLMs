@@ -553,25 +553,27 @@
                 <button class="ml-2 underline" @click="toolManifestError = ''">dismiss</button>
               </div>
               <div class="flex flex-col gap-2">
-                <div
+                <!-- The whole row is one <label>: a single activation path, so
+                     clicking the name toggles once instead of twice (which
+                     cancelled itself out and made the checkboxes look dead). -->
+                <label
                   v-for="tool in wordToolsList"
                   :key="tool.name"
-                  class="flex items-center gap-2 rounded-md border border-border bg-surface p-2 hover:border-accent"
+                  class="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-surface p-2 hover:border-accent"
                 >
                   <input
-                    :id="'tool-' + tool.name"
                     type="checkbox"
                     :checked="isToolEnabled(tool.name, !tool.isGeneral)"
                     class="h-4 w-4 cursor-pointer"
                     @change="toggleTool(tool.name, !tool.isGeneral)"
                   />
-                  <div class="flex flex-col" @click="toggleTool(tool.name, !tool.isGeneral)">
-                    <label :for="'tool-' + tool.name" class="text-xs font-semibold text-secondary">{{ tool.name }}</label>
+                  <span class="flex flex-col">
+                    <span class="text-xs font-semibold text-secondary">{{ tool.name }}</span>
                     <span class="text-xs text-secondary/90">
                       {{ tool.description }}
                     </span>
-                  </div>
-                </div>
+                  </span>
+                </label>
               </div>
             </div>
           </div>
@@ -675,29 +677,89 @@
                   </div>
                 </div>
 
+                <!-- Why the server is down, straight from the backend -->
+                <div
+                  v-if="server.status !== 'connected' && server.last_error"
+                  class="ml-4 rounded-md border border-red-300 bg-red-50 p-1.5 text-xs wrap-break-word text-red-700 dark:border-red-700 dark:bg-red-900/20 dark:text-red-400"
+                >
+                  {{ t('mcpLastError') }}: {{ server.last_error }}
+                </div>
+
                 <!-- Tools list (when connected) -->
                 <div v-if="server.status === 'connected' && server.tools.length > 0" class="flex flex-col gap-1 pl-4">
-                  <span class="text-xs text-secondary">{{ server.tools.length }} {{ t('mcpToolsDiscovered') }}</span>
-                  <div
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs text-secondary">{{ server.tools.length }} {{ t('mcpToolsDiscovered') }}</span>
+                    <div class="flex gap-1">
+                      <button
+                        class="cursor-pointer rounded border border-border bg-bg-secondary px-1.5 py-0.5 text-xs text-secondary hover:border-accent"
+                        @click="setServerToolsEnabled(server, true)"
+                      >
+                        {{ t('mcpEnableAll') }}
+                      </button>
+                      <button
+                        class="cursor-pointer rounded border border-border bg-bg-secondary px-1.5 py-0.5 text-xs text-secondary hover:border-accent"
+                        @click="setServerToolsEnabled(server, false)"
+                      >
+                        {{ t('mcpDisableAll') }}
+                      </button>
+                    </div>
+                  </div>
+                  <label
                     v-for="tool in server.tools"
                     :key="tool.name"
-                    class="flex items-center gap-2 rounded-md border border-border bg-bg-secondary p-1.5 hover:border-accent"
+                    class="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-bg-secondary p-1.5 hover:border-accent"
                   >
                     <input
-                      :id="'mcp-tool-' + tool.name"
                       type="checkbox"
                       :checked="enabledMcpTools.has(tool.name)"
                       class="h-3.5 w-3.5 cursor-pointer"
                       @change="toggleMcpTool(tool.name)"
                     />
-                    <div class="flex flex-col cursor-pointer" @click="toggleMcpTool(tool.name)">
-                      <label :for="'mcp-tool-' + tool.name" class="text-xs font-semibold text-secondary">{{ tool.original_name }}</label>
+                    <span class="flex flex-col">
+                      <span class="text-xs font-semibold text-secondary">{{ tool.original_name }}</span>
                       <span v-if="tool.description" class="text-xs text-secondary/80">{{ tool.description }}</span>
-                    </div>
-                  </div>
+                    </span>
+                  </label>
                 </div>
                 <div v-else-if="server.status === 'connected'" class="pl-4 text-xs text-secondary/70 italic">
                   {{ t('mcpNoTools') }}
+                </div>
+              </div>
+
+              <!-- Enabled tools no connected server offers. Harmless now (the
+                   backend skips them with a warning) but this is where they get
+                   cleaned up for good. -->
+              <div
+                v-if="unavailableMcpTools.length > 0"
+                class="flex flex-col gap-1.5 rounded-md border border-border bg-surface p-2"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs font-semibold text-secondary">
+                    {{ t('mcpUnavailableTools') }} ({{ unavailableMcpTools.length }})
+                  </span>
+                  <button
+                    class="cursor-pointer rounded border border-border bg-bg-secondary px-1.5 py-0.5 text-xs text-secondary hover:border-accent"
+                    @click="removeAllUnavailableMcpTools"
+                  >
+                    {{ t('mcpRemoveAllStale') }}
+                  </button>
+                </div>
+                <p class="text-xs leading-normal text-secondary/80">{{ t('mcpUnavailableToolsDescription') }}</p>
+                <div
+                  v-for="name in unavailableMcpTools"
+                  :key="name"
+                  class="flex items-center justify-between gap-2 rounded-md border border-border bg-bg-secondary p-1.5"
+                >
+                  <span class="flex flex-col">
+                    <span class="font-mono text-xs text-secondary">{{ name }}</span>
+                    <span v-if="ownerOfMcpTool(name)" class="text-xs text-secondary/70">{{ ownerOfMcpTool(name) }}</span>
+                  </span>
+                  <button
+                    class="shrink-0 cursor-pointer rounded border border-border bg-surface px-1.5 py-0.5 text-xs text-secondary hover:border-accent"
+                    @click="removeMcpToolFromEnabled(name)"
+                  >
+                    {{ t('mcpRemoveStale') }}
+                  </button>
                 </div>
               </div>
             </div>
@@ -940,6 +1002,9 @@ const enabledGeneralTools = ref<Set<string>>(new Set())
 // MCP state
 const mcpServers = ref<McpServerInfo[]>([])
 const enabledMcpTools = ref<Set<string>>(new Set())
+// Every MCP tool name ever discovered. Lets Connect auto-enable genuinely new
+// tools without resurrecting the ones the user switched off.
+const knownMcpTools = ref<Set<string>>(new Set())
 const mcpNewName = ref('')
 const mcpNewCommand = ref('')
 const mcpNewArgs = ref('')
@@ -1356,19 +1421,27 @@ const isToolEnabled = (toolName: string, isWordTool: boolean): boolean => {
 
 // --- MCP Server Management ---
 
-const loadMcpToolPreferences = () => {
-  const stored = localStorage.getItem('enabledMcpTools')
-  if (stored) {
-    try {
-      enabledMcpTools.value = new Set(JSON.parse(stored))
-    } catch {
-      enabledMcpTools.value = new Set()
-    }
+/** Read a localStorage key holding a JSON array of strings; [] on anything else. */
+const readStringSet = (key: string): Set<string> => {
+  const stored = localStorage.getItem(key)
+  if (!stored) return new Set()
+  try {
+    const parsed = JSON.parse(stored)
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(parsed.filter((n: unknown): n is string => typeof n === 'string' && n.length > 0))
+  } catch {
+    return new Set()
   }
+}
+
+const loadMcpToolPreferences = () => {
+  enabledMcpTools.value = readStringSet('enabledMcpTools')
+  knownMcpTools.value = readStringSet('knownMcpTools')
 }
 
 const saveMcpToolPreferences = () => {
   localStorage.setItem('enabledMcpTools', JSON.stringify([...enabledMcpTools.value]))
+  localStorage.setItem('knownMcpTools', JSON.stringify([...knownMcpTools.value]))
 }
 
 const toggleMcpTool = (toolName: string) => {
@@ -1376,6 +1449,54 @@ const toggleMcpTool = (toolName: string) => {
     enabledMcpTools.value.delete(toolName)
   } else {
     enabledMcpTools.value.add(toolName)
+  }
+  knownMcpTools.value.add(toolName)
+  saveMcpToolPreferences()
+}
+
+/** Enable or disable every tool of one server in a single click. */
+const setServerToolsEnabled = (server: McpServerInfo, enabled: boolean) => {
+  for (const tool of server.tools) {
+    if (enabled) {
+      enabledMcpTools.value.add(tool.name)
+    } else {
+      enabledMcpTools.value.delete(tool.name)
+    }
+    knownMcpTools.value.add(tool.name)
+  }
+  saveMcpToolPreferences()
+}
+
+/**
+ * Enabled tool names no connected server currently offers. These are what used
+ * to wedge every request (the backend raised on them); they are now skipped with
+ * a warning, and this list is the UI escape hatch to clear them for good.
+ */
+const unavailableMcpTools = computed(() => {
+  const available = new Set<string>()
+  for (const server of mcpServers.value) {
+    if (server.status !== 'connected') continue
+    for (const tool of server.tools) available.add(tool.name)
+  }
+  return [...enabledMcpTools.value].filter(name => !available.has(name)).sort()
+})
+
+/** Server this stale tool name came from, by tool prefix — '' when unknown. */
+const ownerOfMcpTool = (toolName: string): string => {
+  const owner = mcpServers.value.find(s => s.tool_prefix && toolName.startsWith(s.tool_prefix))
+  return owner ? owner.name : ''
+}
+
+const removeMcpToolFromEnabled = (toolName: string) => {
+  enabledMcpTools.value.delete(toolName)
+  knownMcpTools.value.delete(toolName)
+  saveMcpToolPreferences()
+}
+
+const removeAllUnavailableMcpTools = () => {
+  for (const name of unavailableMcpTools.value) {
+    enabledMcpTools.value.delete(name)
+    knownMcpTools.value.delete(name)
   }
   saveMcpToolPreferences()
 }
@@ -1421,18 +1542,25 @@ const handleAddMcpServer = async () => {
 const handleDeleteMcpServer = async (serverId: string) => {
   mcpError.value = ''
   try {
-    // Remove any enabled tools from this server
-    const server = mcpServers.value.find(s => s.id === serverId)
-    if (server) {
-      for (const tool of server.tools) {
-        enabledMcpTools.value.delete(tool.name)
+    // The delete endpoint reports the server's tool-name prefix, so stale names
+    // can be pruned even when the server was never connected in this session
+    // (server.tools is empty then, which is why deletion used to leave the
+    // enabled names behind and break every subsequent request).
+    const toolPrefix = await deleteMcpServer(serverId)
+    if (toolPrefix) {
+      for (const name of [...enabledMcpTools.value]) {
+        if (name.startsWith(toolPrefix)) enabledMcpTools.value.delete(name)
+      }
+      for (const name of [...knownMcpTools.value]) {
+        if (name.startsWith(toolPrefix)) knownMcpTools.value.delete(name)
       }
       saveMcpToolPreferences()
     }
-    await deleteMcpServer(serverId)
-    await loadMcpServers()
   } catch (e: any) {
     mcpError.value = e.message
+  } finally {
+    // Always refresh — on failure the list must show what the backend really has.
+    await loadMcpServers()
   }
 }
 
@@ -1441,16 +1569,18 @@ const handleConnectMcp = async (serverId: string) => {
   mcpLoading.value[serverId] = true
   try {
     const tools = await connectMcpServer(serverId)
-    // Auto-enable all newly discovered tools
+    // Auto-enable tools we have never seen before; a tool the user deliberately
+    // switched off stays off across reconnects.
     for (const tool of tools) {
-      enabledMcpTools.value.add(tool.name)
+      if (!knownMcpTools.value.has(tool.name)) enabledMcpTools.value.add(tool.name)
+      knownMcpTools.value.add(tool.name)
     }
     saveMcpToolPreferences()
-    await loadMcpServers()
   } catch (e: any) {
     mcpError.value = e.message
   } finally {
     mcpLoading.value[serverId] = false
+    await loadMcpServers()
   }
 }
 
@@ -1458,20 +1588,15 @@ const handleDisconnectMcp = async (serverId: string) => {
   mcpError.value = ''
   mcpLoading.value[serverId] = true
   try {
-    // Remove enabled tools for this server
-    const server = mcpServers.value.find(s => s.id === serverId)
-    if (server) {
-      for (const tool of server.tools) {
-        enabledMcpTools.value.delete(tool.name)
-      }
-      saveMcpToolPreferences()
-    }
+    // Enabled tools are left alone: disconnecting is temporary, and the backend
+    // now skips unavailable tools with a warning instead of failing the request.
+    // Reconnecting restores exactly the selection the user had.
     await disconnectMcpServer(serverId)
-    await loadMcpServers()
   } catch (e: any) {
     mcpError.value = e.message
   } finally {
     mcpLoading.value[serverId] = false
+    await loadMcpServers()
   }
 }
 

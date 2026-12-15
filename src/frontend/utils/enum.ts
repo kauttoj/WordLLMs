@@ -18,7 +18,6 @@ export const localStorageKey = {
   tavilyApiKey: 'tavilyApiKey',
   costDisplayCurrency: 'costDisplayCurrency',
   costCurrencyRate: 'costCurrencyRate',
-  threadId: 'threadId',
   // openai api
   openaiReasoningEffort: 'openaiReasoningEffort',
   apiKey: 'apiKey',
@@ -86,6 +85,7 @@ export const localStorageKey = {
   togetheraiCustomModels: 'togetheraiCustomModels',
   // mcp
   enabledMcpTools: 'enabledMcpTools',
+  knownMcpTools: 'knownMcpTools',
   // proxy
   enableProxy: 'enableProxy',
   proxy: 'proxy',
