@@ -123,6 +123,27 @@ def _build_tool_sections(tools: list) -> str:
         ]
         strategy.append('## Text Formatting\n' + '\n'.join(f'- {l}' for l in fmt_lines))
 
+    # Document structure, tables, comments, and tracked changes guidance
+    doc_lines: list[str] = []
+    if 'get_document_outline' in tool_names:
+        doc_lines.append(
+            'On long documents, inspect the document outline first to map headings, tables, comments, and tracked changes before reading full text.'
+        )
+    if tool_names & {'get_table_content', 'edit_table'}:
+        doc_lines.append(
+            'For structured table edits, read cell contents by table index and update cells/rows directly rather than using plain-text search-and-replace.'
+        )
+    if tool_names & {'get_comments', 'manage_comment'}:
+        doc_lines.append(
+            'When working with review comments, fetch comment IDs first before replying, resolving, reopening, or deleting.'
+        )
+    if tool_names & {'get_tracked_changes', 'manage_tracked_changes'}:
+        doc_lines.append(
+            'When managing revisions, list tracked changes first to inspect their indices and types before accepting or rejecting.'
+        )
+    if doc_lines:
+        strategy.append('## Structure, Tables & Review\n' + '\n'.join(f'- {l}' for l in doc_lines))
+
     if strategy:
         sections.append('# Tool Strategy\n' + '\n\n'.join(strategy))
 

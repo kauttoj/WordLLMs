@@ -927,6 +927,7 @@ import { localStorageKey } from '@/utils/enum'
 import { createDefaultMultiAgentConfig, readMultiAgentConfig } from '@/utils/multiAgentConfig'
 import useSettingForm from '@/utils/settingForm'
 import { Setting_Names, SettingNames, settingPreset } from '@/utils/settingPreset'
+import { reconcileEnabledWordTools } from '@/utils/toolPreferences'
 const { t } = useI18n()
 const router = useRouter()
 const settingForm = useSettingForm()
@@ -1321,10 +1322,15 @@ const loadToolPreferences = () => {
 // missing manifest leaves stored preferences untouched (see task spec).
 const applyManifestDefaults = (manifest: ToolManifestEntry[]) => {
   let changed = false
+  const allWordFromManifest = manifest.filter(t => t.kind === 'client').map(t => toFrontendName(t.name))
   if (wordToolsNeedDefault) {
-    enabledWordTools.value = new Set(manifest.filter(t => t.kind === 'client').map(t => toFrontendName(t.name)))
+    enabledWordTools.value = new Set(allWordFromManifest)
+    localStorage.setItem('knownWordTools', JSON.stringify(allWordFromManifest))
     wordToolsNeedDefault = false
     changed = true
+  } else {
+    // Reconcile newly shipped built-in Word tools without resurrecting user opt-outs
+    enabledWordTools.value = new Set(reconcileEnabledWordTools(allWordFromManifest))
   }
   if (generalToolsNeedDefault) {
     enabledGeneralTools.value = new Set(manifest.filter(t => t.kind === 'server').map(t => toFrontendName(t.name)))

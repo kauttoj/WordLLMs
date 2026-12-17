@@ -604,6 +604,7 @@ import { message as messageUtil } from '@/utils/message'
 import { ToolCallMessage } from '@/utils/messageTypes'
 import useSettingForm from '@/utils/settingForm'
 import { settingPreset } from '@/utils/settingPreset'
+import { reconcileEnabledWordTools } from '@/utils/toolPreferences'
 import { getCleanSelectedText, wordToolExecutors, WordToolName } from '@/utils/wordTools'
 import { readMultiAgentConfig } from '@/utils/multiAgentConfig'
 
@@ -639,16 +640,7 @@ const enabledGeneralTools = ref<GeneralToolName[]>(loadEnabledGeneralTools())
 const enabledMcpTools = ref<string[]>(loadEnabledMcpTools())
 
 function loadEnabledWordTools(): WordToolName[] {
-  const stored = localStorage.getItem('enabledWordTools')
-  if (stored) {
-    try {
-      const parsed = JSON.parse(stored)
-      return parsed.filter((name: string) => allWordToolNames.includes(name as WordToolName))
-    } catch {
-      return [...allWordToolNames]
-    }
-  }
-  return [...allWordToolNames]
+  return reconcileEnabledWordTools(allWordToolNames) as WordToolName[]
 }
 
 function loadEnabledGeneralTools(): GeneralToolName[] {
@@ -1768,7 +1760,7 @@ async function insertToDocument(content: string, type: insertTypes) {
   if (useWordFormatting.value) {
     await insertFormattedResult(content, insertType)
   } else {
-    insertResult(content, insertType)
+    await insertResult(content, insertType)
   }
 }
 

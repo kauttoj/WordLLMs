@@ -1,6 +1,29 @@
 import { getBackendUrl } from '@/api/config'
 
 /**
+ * Word's `body.search()` / `range.search()` hard-rejects strings longer than
+ * 255 characters (`SearchStringInvalidOrTooLong`). Stay safely below that cap
+ * when constructing search anchors.
+ */
+export const MAX_SEARCH_LEN = 200
+
+/**
+ * Check whether a Word JavaScript API requirement set is supported by the
+ * current host (e.g. `WordApi 1.6`, `WordApiDesktop 1.4`). Returns `false`
+ * safely outside Word or when the host does not advertise the set.
+ */
+export function isWordApiSupported(
+  setName: 'WordApi' | 'WordApiDesktop' | 'WordApiOnline',
+  version: string,
+): boolean {
+  try {
+    return Boolean(typeof Office !== 'undefined' && Office.context?.requirements?.isSetSupported?.(setName, version))
+  } catch {
+    return false
+  }
+}
+
+/**
  * Render an Office.js failure into a message the LLM can actually act on.
  *
  * `OfficeExtension.Error.message` is frequently just "GeneralException", which
@@ -51,7 +74,7 @@ function sanitizeWordText(text: string): string {
  * Only runs on text >= 150 chars (short text is never markdown dumps).
  * Only strips patterns with near-zero false-positive risk.
  */
-function stripMarkdown(text: string): string {
+export function stripMarkdown(text: string): string {
   if (text.length < 150) return text
 
   const original = text
@@ -87,13 +110,13 @@ function stripMarkdown(text: string): string {
     // Strikethrough: ~~text~~ → text
     stripped = stripped.replace(/~~(.+?)~~/g, '$1')
 
-    // Bold+italic: ***text*** or ___text___ → text
+    // Bold+italic: ***text*** or ___text___ → text (guard underscore against identifiers)
     stripped = stripped.replace(/\*{3}(.+?)\*{3}/g, '$1')
-    stripped = stripped.replace(/_{3}(.+?)_{3}/g, '$1')
+    stripped = stripped.replace(/(?<![A-Za-z0-9_])_{3}(.+?)_{3}(?![A-Za-z0-9_])/g, '$1')
 
-    // Bold: **text** or __text__ → text
+    // Bold: **text** or __multi word__ → text (require space inside __...__ to protect Python __init__ / dunder identifiers)
     stripped = stripped.replace(/\*{2}(.+?)\*{2}/g, '$1')
-    stripped = stripped.replace(/_{2}(.+?)_{2}/g, '$1')
+    stripped = stripped.replace(/(?<![A-Za-z0-9_])_{2}(?!_)([^_]*\s[^_]*?)(?<!_)_{2}(?![A-Za-z0-9_])/g, '$1')
 
     result.push(stripped)
   }
@@ -200,13 +223,14 @@ async function fetchImageAsBase64(imageUrl: string): Promise<ProxiedImage> {
 
 /**
  * Normalize line endings, including literal two-character \n sequences that
- * LLMs sometimes emit instead of real newline characters.
+ * LLMs sometimes emit instead of real newline characters, without corrupting
+ * Windows file paths (e.g. `C:\new_folder\notes.txt`).
  */
-function normalizeLineBreaks(text: string): string {
+export function normalizeLineBreaks(text: string): string {
   return text
-    .replace(/\\n/g, '\n') // literal backslash+n → newline
     .replace(/\r\n/g, '\n') // Windows CRLF → LF
     .replace(/\r/g, '\n') // old Mac CR → LF
+    .replace(/(?<![A-Za-z]:)(?<![A-Za-z]:\\[^\s]*)(?<!\\)\\n/g, '\n') // literal \n → newline (skip Windows paths & \\n)
 }
 
 /**
@@ -222,7 +246,7 @@ function normalizeLineBreaks(text: string): string {
  * keepStyle=false (default): subsequent paragraphs reset to Normal to prevent
  * heading style bleeding. keepStyle=true: style inherits from first paragraph.
  */
-async function insertTextSafe(
+export async function insertTextSafe(
   context: Word.RequestContext,
   range: Word.Range,
   text: string,
@@ -235,7 +259,7 @@ async function insertTextSafe(
   const created: Word.Paragraph[] = []
   let previous: Word.Paragraph | null = null
   for (let i = 1; i < lines.length; i++) {
-    const para = previous
+    const para: Word.Paragraph = previous
       ? previous.insertParagraph(lines[i], 'After')
       : firstRange.insertParagraph(lines[i], 'After')
     if (!keepStyle) para.styleBuiltIn = 'Normal'
@@ -279,7 +303,7 @@ async function insertTextSafe(
  * promise: "after the cursor" means after the paragraph the cursor is in.
  * Syncs once; the caller still owns the final sync.
  */
-async function getBlockAnchor(
+export async function getBlockAnchor(
   context: Word.RequestContext,
   range: Word.Range,
   location: string,
@@ -307,7 +331,7 @@ async function getBlockAnchor(
  *
  * Syncs once to read `isListItem`; the caller still owns the final sync.
  */
-async function detachFromInheritedList(
+export async function detachFromInheritedList(
   context: Word.RequestContext,
   paragraphs: Word.Paragraph[],
 ): Promise<void> {
@@ -377,9 +401,33 @@ interface FindMatch {
   hasBoundaries: boolean
 }
 
-function parseOoxml(ooxml: string): ParsedDocument {
+/**
+ * Locate the `<w:body>` element inside `/word/document.xml` of an OPC flat XML
+ * package returned by `getOoxml()`. Scoping to `<w:body>` guarantees that
+ * auxiliary parts (comments, footnotes, endnotes, headers, footers, styles)
+ * never leak text into body `cleanText`. Falls back to the first `body` node
+ * or `documentElement` for bare XML fragments.
+ */
+function findOoxmlBodyRoot(xmlDoc: Document): Element {
+  const parts = Array.from(xmlDoc.getElementsByTagName('*')).filter(el => el.localName === 'part')
+  for (const part of parts) {
+    const name = part.getAttribute('pkg:name') ?? part.getAttribute('name')
+    if (name === '/word/document.xml') {
+      const body = Array.from(part.getElementsByTagName('*')).find(el => el.localName === 'body')
+      if (body) return body
+      return part
+    }
+  }
+  const anyBody = Array.from(xmlDoc.getElementsByTagName('*')).find(el => el.localName === 'body')
+  return anyBody ?? xmlDoc.documentElement
+}
+
+export function parseOoxml(ooxml: string): ParsedDocument {
   const parser = new DOMParser()
   const xmlDoc = parser.parseFromString(ooxml, 'application/xml')
+  if (xmlDoc.getElementsByTagName('parsererror').length > 0) {
+    throw new Error('Failed to parse document OOXML: malformed XML returned by Word.')
+  }
 
   let cleanText = ''
   const boundaries: boolean[] = []
@@ -410,14 +458,18 @@ function parseOoxml(ooxml: string): ParsedDocument {
       if (child.nodeType !== 1) continue
       const ln = (child as Element).localName
 
-      if (ln === 'del' || ln === 'comment') {
+      if (ln === 'del' || ln === 'moveFrom' || ln === 'comment') {
         // Soft break only. Word cannot match a search string across a tracked
-        // deletion or a comment anchor, so anchor resolution has to stop here —
-        // but the surrounding text is still one continuous paragraph, and
-        // rendering a \n here would report a paragraph split that isn't real.
+        // deletion, tracked move-source, or comment anchor, so anchor
+        // resolution stops here — while keeping surrounding text one paragraph.
         pendingBreak = true
         continue
       }
+
+      // AlternateContent duplicates text in <mc:Choice> and <mc:Fallback>
+      // (modern text boxes, shapes, equations). Skip the Fallback branch so
+      // visible text is never double-counted.
+      if (ln === 'Fallback') continue
 
       if (ln === 'fldChar') {
         const type = (child as Element).getAttribute('w:fldCharType')
@@ -449,8 +501,8 @@ function parseOoxml(ooxml: string): ParsedDocument {
         continue
       }
 
-      // Explicit line break (Shift+Enter)
-      if (ln === 'br') {
+      // Explicit line break (Shift+Enter) or carriage return
+      if (ln === 'br' || ln === 'cr') {
         markHardBreak()
         continue
       }
@@ -475,7 +527,7 @@ function parseOoxml(ooxml: string): ParsedDocument {
     }
   }
 
-  walk(xmlDoc.documentElement)
+  walk(findOoxmlBodyRoot(xmlDoc))
   return { cleanText, boundaries, hardBreaks }
 }
 
@@ -498,7 +550,7 @@ function sliceToDisplay(cleanText: string, hardBreaks: boolean[], from: number, 
  *  Strips newlines (cleanText has none) and throws on characters body.search()
  *  cannot handle, so the LLM receives a clear actionable error instead of
  *  an opaque GeneralException. */
-function prepareSearchText(raw: string, paramName = 'searchText'): string {
+export function prepareSearchText(raw: string, paramName = 'searchText'): string {
   if (typeof raw !== 'string' || raw.length === 0) {
     throw new Error(`${paramName} must be a non-empty string`)
   }
@@ -551,17 +603,27 @@ function countOccurrences(haystack: string, needle: string): number {
 
 /** Build an anchor for a single-segment occurrence that body.search() failed to
  *  match by extending the match into its containing segment until the substring
- *  is unique in cleanText (or segment edges are reached). */
-function synthesiseUniqueAnchor(
+ *  is unique in cleanText (capped at MAX_SEARCH_LEN to respect Word's 255-char
+ *  search limit). Long matches split into dual start/end anchors. */
+export function synthesiseUniqueAnchor(
   cleanText: string,
   boundaries: boolean[],
   start: number,
   end: number,
 ): AnchorResult {
+  if (end - start + 1 > MAX_SEARCH_LEN) {
+    return {
+      startAnchor: cleanText.slice(start, start + MAX_SEARCH_LEN),
+      endAnchor: cleanText.slice(end - MAX_SEARCH_LEN + 1, end + 1),
+      isSingle: false,
+      startOffset: 0,
+      endOffset: 0,
+    }
+  }
   const { segStart, segEnd } = findContiguousRange(boundaries, start)
   let from = start
   let to = end
-  while (countOccurrences(cleanText, cleanText.slice(from, to + 1)) > 1) {
+  while (to - from + 1 < MAX_SEARCH_LEN && countOccurrences(cleanText, cleanText.slice(from, to + 1)) > 1) {
     if (from > segStart) from--
     else if (to < segEnd) to++
     else break
@@ -576,7 +638,7 @@ function synthesiseUniqueAnchor(
   }
 }
 
-function resolveAnchors(cleanText: string, boundaries: boolean[], start: number, end: number): AnchorResult {
+export function resolveAnchors(cleanText: string, boundaries: boolean[], start: number, end: number): AnchorResult {
   const segments: [number, number][] = []
   let segBegin = start
   for (let i = start + 1; i <= end; i++) {
@@ -588,10 +650,21 @@ function resolveAnchors(cleanText: string, boundaries: boolean[], start: number,
   segments.push([segBegin, end])
 
   if (segments.length === 1) {
+    if (end - start + 1 <= MAX_SEARCH_LEN) {
+      return {
+        startAnchor: cleanText.slice(start, end + 1),
+        endAnchor: cleanText.slice(start, end + 1),
+        isSingle: true,
+        startOffset: 0,
+        endOffset: 0,
+      }
+    }
+    // Single segment exceeds Word's 255-char search limit: split into two
+    // <= MAX_SEARCH_LEN edge anchors and connect them with expandTo().
     return {
-      startAnchor: cleanText.slice(start, end + 1),
-      endAnchor: cleanText.slice(start, end + 1),
-      isSingle: true,
+      startAnchor: cleanText.slice(start, start + MAX_SEARCH_LEN),
+      endAnchor: cleanText.slice(end - MAX_SEARCH_LEN + 1, end + 1),
+      isSingle: false,
       startOffset: 0,
       endOffset: 0,
     }
@@ -608,7 +681,10 @@ function resolveAnchors(cleanText: string, boundaries: boolean[], start: number,
       startOffset = extend
     }
   }
-  const startAnchor = cleanText.slice(sFrom, sTo + 1)
+  // Clamp startAnchor from the right so it always stays <= MAX_SEARCH_LEN while
+  // preserving sFrom and startOffset.
+  const clampedSTo = Math.min(sTo, sFrom + MAX_SEARCH_LEN - 1)
+  const startAnchor = cleanText.slice(sFrom, clampedSTo + 1)
 
   const [eFrom] = segments[segments.length - 1]
   let eTo = segments[segments.length - 1][1]
@@ -621,7 +697,10 @@ function resolveAnchors(cleanText: string, boundaries: boolean[], start: number,
       endOffset = extend
     }
   }
-  const endAnchor = cleanText.slice(eFrom, eTo + 1)
+  // Clamp endAnchor from the left so it always stays <= MAX_SEARCH_LEN while
+  // preserving eTo and endOffset.
+  const clampedEFrom = Math.max(eFrom, eTo - MAX_SEARCH_LEN + 1)
+  const endAnchor = cleanText.slice(clampedEFrom, eTo + 1)
 
   return { startAnchor, endAnchor, isSingle: false, startOffset, endOffset }
 }
@@ -650,6 +729,10 @@ async function searchBody(
   text: string,
   label: string,
 ): Promise<Word.Range[] | null> {
+  if (text.length > 255) {
+    console.warn(`  [WordTools] ${label}: skipped search (>255 chars)`)
+    return null
+  }
   try {
     const r1 = body.search(text, { matchCase: true, matchWildcards: false })
     r1.load('items')
@@ -681,6 +764,10 @@ async function searchWithinRange(
   text: string,
   label: string,
 ): Promise<Word.Range[] | null> {
+  if (text.length > 255) {
+    console.warn(`  [WordTools] ${label}: skipped range search (>255 chars)`)
+    return null
+  }
   try {
     const r = range.search(text, { matchCase: true, matchWildcards: false })
     r.load('items')
@@ -827,7 +914,7 @@ async function resolveAllOccurrences(
   if (positions.length === 0) return []
   console.log(`  [WordTools] Found ${positions.length} cleanText occurrence(s)`)
 
-  // Classify each occurrence
+  // Classify each occurrence (matches > MAX_SEARCH_LEN cannot use single body.search)
   const occurrences: OccurrenceInfo[] = positions.map((idx, pi) => {
     const end = idx + searchText.length - 1
     let hasBoundary = false
@@ -837,11 +924,12 @@ async function resolveAllOccurrences(
         break
       }
     }
+    const needsAnchors = hasBoundary || searchText.length > MAX_SEARCH_LEN
     return {
       cleanIdx: idx,
       end,
-      isSingle: !hasBoundary,
-      anchors: hasBoundary ? resolveAnchors(cleanText, boundaries, idx, end) : null,
+      isSingle: !needsAnchors,
+      anchors: needsAnchors ? resolveAnchors(cleanText, boundaries, idx, end) : null,
       positionIndex: pi,
     }
   })
@@ -930,36 +1018,94 @@ async function getDocumentParsed(context: Word.RequestContext): Promise<{ body: 
   return { body, parsed }
 }
 
+/**
+ * Run `fn` with `changeTrackingMode = trackAll` and ALWAYS restore the user's
+ * previous tracking mode — including `await context.sync()` — in `finally` so
+ * a failing edit can never leave Track Changes stuck ON.
+ */
+async function withTrackChanges<T>(context: Word.RequestContext, fn: () => Promise<T>): Promise<T> {
+  context.document.load('changeTrackingMode')
+  await context.sync()
+  const saved = context.document.changeTrackingMode
+  context.document.changeTrackingMode = Word.ChangeTrackingMode.trackAll
+  let result!: T
+  let mainErr: unknown
+  let hasErr = false
+  let restoreErr: unknown
+  let hasRestoreErr = false
+  try {
+    result = await fn()
+  } catch (e) {
+    mainErr = e
+    hasErr = true
+  } finally {
+    context.document.changeTrackingMode = saved
+    try {
+      await context.sync()
+    } catch (e) {
+      console.error('[WordTools] Failed to restore changeTrackingMode:', e)
+      restoreErr = e
+      hasRestoreErr = true
+    }
+  }
+  if (hasErr) throw mainErr
+  if (hasRestoreErr) throw restoreErr
+  return result
+}
+
+async function resetMultilineStyles(
+  context: Word.RequestContext,
+  ranges: Word.Range[],
+): Promise<void> {
+  if (ranges.length === 0) return
+  const paraCollections = ranges.map(r => {
+    const paras = r.paragraphs
+    paras.load('items')
+    return paras
+  })
+  await context.sync()
+  let mutated = false
+  for (const paras of paraCollections) {
+    for (let i = 1; i < paras.items.length; i++) {
+      paras.items[i].styleBuiltIn = 'Normal'
+      mutated = true
+    }
+  }
+  if (mutated) await context.sync()
+}
+
+async function trackedReplaceBatch(
+  context: Word.RequestContext,
+  rangesRightToLeft: Word.Range[],
+  rawNewText: string,
+  keepStyle = false,
+): Promise<void> {
+  const newText = normalizeLineBreaks(rawNewText)
+  await withTrackChanges(context, async () => {
+    for (const range of rangesRightToLeft) {
+      try {
+        range.insertText(newText, Word.InsertLocation.replace)
+        await context.sync()
+      } catch (e) {
+        if (isOfficeError(e)) throw enrichOfficeError(e, 'insertText', newText)
+        throw e
+      }
+    }
+  })
+  // Reset style on non-first paragraphs after restoring changeTrackingMode
+  // to prevent heading style bleeding without spurious formatting revisions.
+  if (!keepStyle && newText.includes('\n')) {
+    await resetMultilineStyles(context, rangesRightToLeft)
+  }
+}
+
 async function trackedReplace(
   context: Word.RequestContext,
   range: Word.Range,
   newText: string,
   keepStyle = false,
 ): Promise<void> {
-  newText = normalizeLineBreaks(newText)
-  context.document.load('changeTrackingMode')
-  await context.sync()
-  const saved = context.document.changeTrackingMode
-  context.document.changeTrackingMode = Word.ChangeTrackingMode.trackAll
-  try {
-    range.insertText(newText, Word.InsertLocation.replace)
-    await context.sync()
-  } catch (e) {
-    context.document.changeTrackingMode = saved
-    if (isOfficeError(e)) throw enrichOfficeError(e, 'insertText', newText)
-    throw e
-  }
-  context.document.changeTrackingMode = saved
-  // Reset style on non-first paragraphs to prevent heading style bleeding
-  if (!keepStyle && newText.includes('\n')) {
-    const paras = range.paragraphs
-    paras.load('items')
-    await context.sync()
-    for (let i = 1; i < paras.items.length; i++) {
-      paras.items[i].styleBuiltIn = 'Normal'
-    }
-  }
-  await context.sync()
+  await trackedReplaceBatch(context, [range], newText, keepStyle)
 }
 
 /**
@@ -1015,6 +1161,94 @@ async function resolveAllOccurrencesCaseAware(
   }
   allRanges.sort((a, b) => a.pos - b.pos)
   return allRanges.map(r => r.range)
+}
+
+const KNOWN_BUILTIN_STYLES = new Set<string>([
+  'Normal',
+  'Heading1',
+  'Heading2',
+  'Heading3',
+  'Heading4',
+  'Heading5',
+  'Heading6',
+  'Heading7',
+  'Heading8',
+  'Heading9',
+  'Title',
+  'Subtitle',
+  'Quote',
+  'IntenseQuote',
+  'ListParagraph',
+  'NoSpacing',
+  'SubtleEmphasis',
+  'Emphasis',
+  'IntenseEmphasis',
+  'Strong',
+  'SubtleReference',
+  'IntenseReference',
+  'BookTitle',
+  'Bibliography',
+  'TocHeading',
+  'Caption',
+])
+
+/**
+ * Apply either a built-in style enum (`styleBuiltIn`) or a custom/localized
+ * document style name (`style`). Using `styleBuiltIn` for known enum names
+ * guarantees locale independence (e.g. "Heading1" works in German/Chinese Word),
+ * while falling back to `.style` unlocks custom corporate/academic template styles.
+ */
+function applyStyleToTarget(target: { style: string; styleBuiltIn: Word.BuiltInStyleName | string }, style: string) {
+  const trimmed = style.trim()
+  if (!trimmed) throw new Error('Style name must be a non-empty string.')
+  if (KNOWN_BUILTIN_STYLES.has(trimmed)) {
+    target.styleBuiltIn = trimmed as Word.BuiltInStyleName
+  } else {
+    target.style = trimmed
+  }
+}
+
+/**
+ * Sanitize a bookmark name to conform to Word's native bookmark rules:
+ * must begin with an ASCII letter, contain only letters/digits/underscores,
+ * and be at most 40 characters long.
+ */
+export function sanitizeBookmarkName(raw: string): string {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/\s+/g, '_')
+    .replace(/[^A-Za-z0-9_]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+/, '')
+  if (!cleaned) {
+    throw new Error('Bookmark name must contain at least one letter or digit.')
+  }
+  const prefixed = /^[A-Za-z]/.test(cleaned) ? cleaned : `b_${cleaned}`
+  return prefixed.slice(0, 40)
+}
+
+/**
+ * Normalize optional 2D table data to exact `rows x columns` strings so Word's
+ * `insertTable()` never throws `InvalidArgument` on ragged or non-string input.
+ */
+export function normalizeTableData(rows: number, columns: number, data?: unknown[][]): string[][] {
+  if (!Number.isInteger(rows) || rows < 1) {
+    throw new Error(`insert_table: "rows" must be a positive integer (got ${rows}).`)
+  }
+  if (!Number.isInteger(columns) || columns < 1) {
+    throw new Error(`insert_table: "columns" must be a positive integer (got ${columns}).`)
+  }
+  const result: string[][] = []
+  for (let r = 0; r < rows; r++) {
+    const srcRow = Array.isArray(data?.[r]) ? data![r] : []
+    const outRow: string[] = []
+    for (let c = 0; c < columns; c++) {
+      const cell = srcRow[c]
+      outRow.push(cell === null || cell === undefined ? '' : String(cell))
+    }
+    result.push(outRow)
+  }
+  return result
 }
 
 export const wordToolExecutors = {
@@ -1103,7 +1337,7 @@ export const wordToolExecutors = {
         range = body.getRange('End')
       }
 
-      const endOfInsert = await insertTextSafe(context, range, text, 'End', keepStyle)
+      const endOfInsert = await insertTextSafe(context, range, text, Word.InsertLocation.end, keepStyle)
       // Leave the cursor at the end of what was appended. Anything inserted
       // next then continues from there instead of jumping back to wherever the
       // cursor happened to be before the append.
@@ -1130,13 +1364,13 @@ export const wordToolExecutors = {
         paragraph = anchor.insertParagraph(lines[0], location as 'After' | 'Before')
       }
       if (style) {
-        paragraph.styleBuiltIn = style as Word.BuiltInStyleName
+        applyStyleToTarget(paragraph, style)
       }
       const inserted: Word.Paragraph[] = [paragraph]
       for (let i = 1; i < lines.length; i++) {
         const nextPara = paragraph.insertParagraph(lines[i], 'After')
         if (style) {
-          nextPara.styleBuiltIn = style as Word.BuiltInStyleName
+          applyStyleToTarget(nextPara, style)
         }
         paragraph = nextPara
         inserted.push(nextPara)
@@ -1153,17 +1387,37 @@ export const wordToolExecutors = {
   },
 
   formatText: async (args: any) => {
-    const { bold, italic, underline, fontSize, fontName, fontColor, highlightColor } = args
+    const {
+      bold,
+      italic,
+      underline,
+      strikeThrough,
+      subscript,
+      superscript,
+      fontSize,
+      fontName,
+      fontColor,
+      highlightColor,
+    } = args
     return Word.run(async context => {
       const range = context.document.getSelection()
 
       if (bold !== undefined) range.font.bold = bold
       if (italic !== undefined) range.font.italic = italic
       if (underline !== undefined) range.font.underline = underline
+      if (strikeThrough !== undefined) range.font.strikeThrough = strikeThrough
+      if (subscript !== undefined) range.font.subscript = subscript
+      if (superscript !== undefined) range.font.superscript = superscript
       if (fontSize !== undefined) range.font.size = fontSize
       if (fontName !== undefined) range.font.name = fontName
       if (fontColor !== undefined) range.font.color = fontColor
-      if (highlightColor !== undefined) range.font.highlightColor = highlightColor
+      if (highlightColor !== undefined) {
+        if (highlightColor === null || highlightColor === '' || highlightColor === 'None') {
+          range.font.highlightColor = null as unknown as string
+        } else {
+          range.font.highlightColor = highlightColor
+        }
+      }
 
       await context.sync()
       return 'Successfully applied formatting'
@@ -1192,10 +1446,9 @@ export const wordToolExecutors = {
         )
       }
 
-      // Replace right-to-left to preserve earlier range positions
-      for (let i = ranges.length - 1; i >= 0; i--) {
-        await trackedReplace(context, ranges[i], replaceText, keepStyle)
-      }
+      // Replace right-to-left to preserve earlier range positions, saving/restoring Track Changes once.
+      const reversed = [...ranges].reverse()
+      await trackedReplaceBatch(context, reversed, replaceText, keepStyle)
 
       const unresolved = cleanPositions - ranges.length
       const suffix =
@@ -1220,20 +1473,20 @@ export const wordToolExecutors = {
           throw new Error('Nothing is selected.')
         }
 
-        // Fast path: try direct search within selection
-        const simpleResults = selection.search(searchText, {
-          matchCase: true,
-          matchWildcards: false,
-        })
-        simpleResults.load('items')
-        await context.sync()
+        // Fast path: try direct search within selection (only when within Word's 255-char search cap)
+        if (searchText.length <= MAX_SEARCH_LEN) {
+          const simpleResults = selection.search(searchText, {
+            matchCase,
+            matchWildcards: false,
+          })
+          simpleResults.load('items')
+          await context.sync()
 
-        if (simpleResults.items.length > 0) {
-          console.log(`  [WordTools] Simple search: ${simpleResults.items.length} match(es) in selection`)
-          for (let i = simpleResults.items.length - 1; i >= 0; i--) {
-            await trackedReplace(context, simpleResults.items[i], replaceText, keepStyle)
+          if (simpleResults.items.length > 0) {
+            console.log(`  [WordTools] Simple search: ${simpleResults.items.length} match(es) in selection`)
+            await trackedReplaceBatch(context, [...simpleResults.items].reverse(), replaceText, keepStyle)
+            return `Replaced ${simpleResults.items.length} occurrence(s) of "${searchText}" in the selection with "${replaceText}"`
           }
-          return `Replaced ${simpleResults.items.length} occurrence(s) of "${searchText}" in the selection with "${replaceText}"`
         }
 
         // Fallback: full OOXML resolution, filter to selection
@@ -1261,9 +1514,7 @@ export const wordToolExecutors = {
         }
 
         // Replace right-to-left
-        for (let i = inSelection.length - 1; i >= 0; i--) {
-          await trackedReplace(context, inSelection[i], replaceText, keepStyle)
-        }
+        await trackedReplaceBatch(context, [...inSelection].reverse(), replaceText, keepStyle)
 
         return `Replaced ${inSelection.length} occurrence(s) of "${searchText}" in the selection with "${replaceText}"`
       })
@@ -1276,117 +1527,144 @@ export const wordToolExecutors = {
 
       const paragraphs = context.document.body.paragraphs
       paragraphs.load('items')
+      const docProps = context.document.properties
+      docProps.load(['title', 'author', 'subject', 'keywords'])
       await context.sync()
 
       const wordCount = displayText.split(/\s+/).filter(word => word.length > 0).length
       const charCount = parsed.cleanText.length
       const paragraphCount = paragraphs.items.length
 
-      return JSON.stringify(
-        {
-          paragraphCount,
-          wordCount,
-          characterCount: charCount,
-        },
-        null,
-        2,
-      )
+      const result: Record<string, unknown> = {
+        paragraphCount,
+        wordCount,
+        characterCount: charCount,
+      }
+
+      // Page count is available on desktop via WordApiDesktop 1.2+.
+      if (isWordApiSupported('WordApiDesktop', '1.2')) {
+        try {
+          const pages = context.document.activeWindow.activePane.pages
+          pages.load('items')
+          await context.sync()
+          result.pageCount = pages.items.length
+        } catch {
+          // Graceful degradation if activeWindow/activePane is unavailable
+        }
+      }
+
+      const metadata: Record<string, string> = {}
+      if (docProps.title) metadata.title = docProps.title
+      if (docProps.author) metadata.author = docProps.author
+      if (docProps.subject) metadata.subject = docProps.subject
+      if (docProps.keywords) metadata.keywords = docProps.keywords
+      if (Object.keys(metadata).length > 0) {
+        result.metadata = metadata
+      }
+
+      return JSON.stringify(result, null, 2)
     })
   },
 
   insertTable: async (args: any) => {
-      const { rows, columns, data } = args
-      return Word.run(async context => {
-        // A table is block content: anchoring it to a partial selection makes
-        // Word split the host paragraph around it. See getBlockAnchor.
-        const anchor = await getBlockAnchor(context, context.document.getSelection(), 'After')
+    const { rows, columns, data } = args
+    const tableData = normalizeTableData(rows, columns, data)
+    return Word.run(async context => {
+      // A table is block content: anchoring it to a partial selection makes
+      // Word split the host paragraph around it. See getBlockAnchor.
+      const anchor = await getBlockAnchor(context, context.document.getSelection(), 'After')
 
-        // Create table data
-        const tableData: string[][] =
-          data ||
-          Array(rows)
-            .fill(null)
-            .map(() => Array(columns).fill(''))
+      const table = anchor.insertTable(rows, columns, 'After', tableData)
+      table.styleBuiltIn = 'GridTable1Light'
+      // Advance cursor past the table for correct ordering.
+      // Must be 'After', not 'End': for a table 'End' is the point *before* the
+      // end-of-table marker, i.e. still inside the last cell. Leaving the cursor
+      // there breaks any following operation Word forbids inside a table — most
+      // visibly insertPageBreak, which fails with GeneralException.
+      table.getRange('After').select()
 
-        const table = anchor.insertTable(rows, columns, 'After', tableData)
-        table.styleBuiltIn = 'GridTable1Light'
-        // Advance cursor past the table for correct ordering.
-        // Must be 'After', not 'End': for a table 'End' is the point *before* the
-        // end-of-table marker, i.e. still inside the last cell. Leaving the cursor
-        // there breaks any following operation Word forbids inside a table — most
-        // visibly insertPageBreak, which fails with GeneralException.
-        table.getRange('After').select()
-
-        await context.sync()
-        return `Successfully inserted ${rows}x${columns} table`
-      })
+      await context.sync()
+      return `Successfully inserted ${rows}x${columns} table`
+    })
   },
 
   insertList: async (args: any) => {
-    const { items, listType } = args
-      if (!Array.isArray(items) || items.length === 0) {
-        throw new Error('insertList: "items" must be a non-empty array of strings.')
+    const { items, listType, levels } = args
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new Error('insert_list: "items" must be a non-empty array of strings.')
+    }
+    if (listType !== 'bullet' && listType !== 'number') {
+      throw new Error(`insert_list: "listType" must be "bullet" or "number" (got "${listType}").`)
+    }
+    const cleanItems = items.map(item =>
+      normalizeLineBreaks(stripMarkdown(String(item ?? ''))).replace(/\n+/g, ' ').trim(),
+    )
+    const itemLevels: number[] = cleanItems.map((_, idx) => {
+      const raw = Array.isArray(levels) ? Number(levels[idx]) : 0
+      return Number.isInteger(raw) && raw >= 0 && raw <= 8 ? raw : 0
+    })
+
+    return Word.run(async context => {
+      // A list is block content: anchoring it to a partial selection makes
+      // Word split the host paragraph around it. See getBlockAnchor.
+      const anchor = await getBlockAnchor(context, context.document.getSelection(), 'After')
+      const firstParagraph = anchor.insertParagraph(cleanItems[0], 'After')
+
+      // Word carries list membership onto a paragraph inserted adjacent to an
+      // existing list, and startNewList() throws GeneralException on a paragraph
+      // that is already a list item. Detaching + resetting indents in one pass
+      // guarantees a fresh top-level list.
+      firstParagraph.load('isListItem')
+      await context.sync()
+      if (firstParagraph.isListItem) {
+        firstParagraph.detachFromList()
       }
-      return Word.run(async context => {
-        // A list is block content: anchoring it to a partial selection makes
-        // Word split the host paragraph around it. See getBlockAnchor.
-        const anchor = await getBlockAnchor(context, context.document.getSelection(), 'After')
-        const firstParagraph = anchor.insertParagraph(items[0], 'After')
+      firstParagraph.leftIndent = 0
+      firstParagraph.firstLineIndent = 0
+      await context.sync()
 
-        // Word carries list membership onto a paragraph inserted adjacent to an
-        // existing list, and startNewList() throws GeneralException on a paragraph
-        // that is already a list item. Detaching first is what makes a list inserted
-        // directly after another list work — without it, the second list always
-        // fails and strands its first item as an orphan in the preceding list.
-        firstParagraph.load('isListItem')
-        await context.sync()
-        if (firstParagraph.isListItem) {
-          firstParagraph.detachFromList()
-          await context.sync()
-        }
+      const list = firstParagraph.startNewList()
+      const created: Word.Paragraph[] = [firstParagraph]
+      for (let i = 1; i < cleanItems.length; i++) {
+        created.push(list.insertParagraph(cleanItems[i], 'End'))
+      }
 
-        // detachFromList() drops list membership but leaves behind the indentation
-        // the old list applied, and a list level's indent IS the paragraph indent
-        // (see setLevelIndents docs) — so the new list's indent stacks on top of the
-        // inherited one and every list inserted after another renders one level
-        // deeper, as a sub-list of its predecessor. Reset to a known baseline.
-        firstParagraph.leftIndent = 0
-        firstParagraph.firstLineIndent = 0
-        await context.sync()
+      const maxLevel = Math.max(...itemLevels)
+      const bulletStyles: Word.ListBullet[] = [
+        Word.ListBullet.solid,
+        Word.ListBullet.hollow,
+        Word.ListBullet.square,
+      ]
+      const numberStyles: Word.ListNumbering[] = [
+        Word.ListNumbering.arabic,
+        Word.ListNumbering.lowerLetter,
+        Word.ListNumbering.lowerRoman,
+      ]
 
-        const list = firstParagraph.startNewList()
-        list.load('$none')
-        await context.sync()
-
-        for (let i = 1; i < items.length; i++) {
-          list.insertParagraph(items[i], 'End')
-        }
-
+      for (let lvl = 0; lvl <= maxLevel; lvl++) {
         if (listType === 'bullet') {
-          list.setLevelBullet(0, Word.ListBullet.solid)
+          list.setLevelBullet(lvl, bulletStyles[lvl % bulletStyles.length])
         } else {
-          // The format string is what Word renders per item; the level number (0)
-          // is substituted for the integer entry, giving "1." / "2." / "3.".
-          list.setLevelNumbering(0, Word.ListNumbering.arabic, [0, '.'])
+          list.setLevelNumbering(lvl, numberStyles[lvl % numberStyles.length], [lvl, '.'])
         }
+        // 18pt (0.25") per nesting level with matching 18pt hanging indent
+        list.setLevelIndents(lvl, 18 * (lvl + 1), -18)
+      }
 
-        // Pin level 0 to Word's default top-level list geometry: 0.25" (18pt) text
-        // indent with a matching hanging indent, so the bullet/number sits at the
-        // margin. This is the list-level counterpart to the paragraph reset above —
-        // together they make the list's depth explicit instead of inherited.
-        list.setLevelIndents(0, 18, -18)
-
-        // Advance cursor past the list for correct ordering
-        const listParagraphs = list.paragraphs
-        listParagraphs.load('items')
+      if (maxLevel > 0) {
         await context.sync()
-        if (listParagraphs.items.length > 0) {
-          listParagraphs.items[listParagraphs.items.length - 1].getRange('End').select()
+        for (let i = 0; i < created.length; i++) {
+          if (itemLevels[i] > 0) {
+            created[i].listItem.level = itemLevels[i]
+          }
         }
+      }
 
-        await context.sync()
-        return `Successfully inserted ${listType} list with ${items.length} items`
-      })
+      // Advance cursor past the last item for correct top-to-bottom ordering
+      created[created.length - 1].getRange('End').select()
+      await context.sync()
+      return `Successfully inserted ${listType} list with ${cleanItems.length} items`
+    })
   },
 
   deleteText: async () => {
@@ -1398,7 +1676,7 @@ export const wordToolExecutors = {
       const len = (range.text ?? '').length
       if (len === 0) {
         throw new Error(
-          'deleteText: nothing is selected. Select text first with findAndSelectText or selectBetweenText.',
+          'delete_text: nothing is selected. Select text first with find_and_select_text or select_between_text.',
         )
       }
       range.delete()
@@ -1409,18 +1687,23 @@ export const wordToolExecutors = {
 
   clearFormatting: async () => {
     return Word.run(async context => {
-      const range = context.document.getSelection()
-      range.styleBuiltIn = 'Normal'
-      range.font.bold = false
-      range.font.italic = false
-      range.font.underline = 'None'
-      range.font.strikeThrough = false
-      range.font.subscript = false
-      range.font.superscript = false
-      // office-js types `highlightColor` as `string`, but the Office.js docs for this
-      // property state that setting it to `null` removes the highlight — the .d.ts is
-      // simply missing `| null`. Narrow assertion to bypass that typing gap only.
-      range.font.highlightColor = null as unknown as string
+      if (isWordApiSupported('WordApiDesktop', '1.4')) {
+        // Native desktop clearFormatting resets both direct character and
+        // paragraph formatting cleanly (including borders/shading/indents).
+        context.document.selection.clearFormatting()
+      } else {
+        const range = context.document.getSelection()
+        range.styleBuiltIn = 'Normal'
+        range.font.bold = false
+        range.font.italic = false
+        range.font.underline = 'None'
+        range.font.strikeThrough = false
+        range.font.subscript = false
+        range.font.superscript = false
+        // office-js types `highlightColor` as `string`, but the Office.js docs for this
+        // property state that setting it to `null` removes the highlight.
+        range.font.highlightColor = null as unknown as string
+      }
       await context.sync()
       return 'Successfully cleared formatting'
     })
@@ -1458,7 +1741,25 @@ export const wordToolExecutors = {
   getRangeInfo: async () => {
     return Word.run(async context => {
       const range = context.document.getSelection()
-      range.load(['text', 'style', 'font/name', 'font/size', 'font/bold', 'font/italic', 'font/underline', 'font/color'])
+      range.load([
+        'text',
+        'style',
+        'styleBuiltIn',
+        'font/name',
+        'font/size',
+        'font/bold',
+        'font/italic',
+        'font/underline',
+        'font/strikeThrough',
+        'font/subscript',
+        'font/superscript',
+        'font/color',
+        'font/highlightColor',
+      ])
+      const paragraphs = range.paragraphs
+      paragraphs.load(
+        'items/isListItem,items/alignment,items/lineSpacing,items/spaceBefore,items/spaceAfter,items/leftIndent,items/rightIndent,items/firstLineIndent',
+      )
       await context.sync()
 
       // getOoxml() throws GeneralException on a collapsed selection — only ask for
@@ -1472,19 +1773,40 @@ export const wordToolExecutors = {
         text = sanitizeWordText(toDisplayText(parseOoxml(ooxmlResult.value)))
       }
 
+      const firstPara = paragraphs.items[0]
+      const paragraphInfo = firstPara
+        ? {
+            paragraphCount: paragraphs.items.length,
+            isListItem: firstPara.isListItem,
+            alignment: firstPara.alignment,
+            lineSpacing: firstPara.lineSpacing,
+            spaceBefore: firstPara.spaceBefore,
+            spaceAfter: firstPara.spaceAfter,
+            leftIndent: firstPara.leftIndent,
+            rightIndent: firstPara.rightIndent,
+            firstLineIndent: firstPara.firstLineIndent,
+          }
+        : undefined
+
       return JSON.stringify(
         {
           hasSelection,
           text,
           style: range.style,
+          styleBuiltIn: range.styleBuiltIn,
           font: {
             name: range.font.name,
             size: range.font.size,
             bold: range.font.bold,
             italic: range.font.italic,
             underline: range.font.underline,
+            strikeThrough: range.font.strikeThrough,
+            subscript: range.font.subscript,
+            superscript: range.font.superscript,
             color: range.font.color,
+            highlightColor: range.font.highlightColor,
           },
+          ...(paragraphInfo ? { paragraph: paragraphInfo } : {}),
         },
         null,
         2,
@@ -1496,12 +1818,27 @@ export const wordToolExecutors = {
     const { scope } = args
     return Word.run(async context => {
       if (scope === 'All') {
-        const body = context.document.body
-        body.select()
+        context.document.body.select()
         await context.sync()
         return 'Successfully selected all text'
       }
-      throw new Error(`selectText: unsupported scope "${scope}"`)
+      if (scope === 'Paragraph') {
+        const anchor = await getBlockAnchor(context, context.document.getSelection(), 'After')
+        anchor.select()
+        await context.sync()
+        return 'Successfully selected current paragraph'
+      }
+      if (scope === 'Start') {
+        context.document.body.getRange('Start').select()
+        await context.sync()
+        return 'Moved cursor to start of document'
+      }
+      if (scope === 'End') {
+        context.document.body.getRange('End').select()
+        await context.sync()
+        return 'Moved cursor to end of document'
+      }
+      throw new Error(`select_text: unsupported scope "${scope}". Supported: "All", "Paragraph", "Start", "End".`)
     })
   },
 
@@ -1549,61 +1886,57 @@ export const wordToolExecutors = {
 
   getTableInfo: async () => {
     return Word.run(async context => {
-        const tables = context.document.body.tables
-        tables.load(['items'])
-        await context.sync()
+      const tables = context.document.body.tables
+      // Batch-load rowCount, isUniform, and per-row cell counts in one sync —
+      // avoids an N+1 sync loop and never touches `table.values`, which can
+      // throw on tables with merged cells.
+      tables.load('items/rowCount,items/isUniform,items/rows/items/cellCount')
+      await context.sync()
 
-        const tableInfos = []
-        for (let i = 0; i < tables.items.length; i++) {
-          const table = tables.items[i]
-          table.load(['rowCount', 'values'])
-          await context.sync()
-
-          const columnCount = table.values && table.values[0] ? table.values[0].length : 0
-
-          tableInfos.push({
-            index: i,
-            rowCount: table.rowCount,
-            columnCount,
-          })
+      const tableInfos = tables.items.map((table, i) => {
+        const rowCellCounts = table.rows.items.map(r => r.cellCount)
+        const columnCount = rowCellCounts[0] ?? 0
+        const info: Record<string, unknown> = {
+          index: i,
+          rowCount: table.rowCount,
+          columnCount,
+          isUniform: table.isUniform,
         }
-
-        return JSON.stringify(
-          {
-            tableCount: tables.items.length,
-            tables: tableInfos,
-          },
-          null,
-          2,
-        )
+        if (!table.isUniform) {
+          info.rowCellCounts = rowCellCounts
+        }
+        return info
       })
+
+      return JSON.stringify(
+        {
+          tableCount: tables.items.length,
+          tables: tableInfos,
+        },
+        null,
+        2,
+      )
+    })
   },
 
   insertBookmark: async (args: any) => {
     const { name } = args
+    const bookmarkName = sanitizeBookmarkName(name)
     return Word.run(async context => {
       const range = context.document.getSelection()
       range.load('text')
       await context.sync()
       if ((range.text ?? '').length === 0) {
         throw new Error(
-          'insertBookmark: nothing is selected. A bookmark must wrap existing text — ' +
-            'select it first with findAndSelectText or selectBetweenText.',
+          'insert_bookmark: nothing is selected. A bookmark must wrap existing text — ' +
+            'select it first with find_and_select_text or select_between_text.',
         )
       }
 
-      const bookmarkName = name.replace(/\s+/g, '_')
-
-      const contentControl = range.insertContentControl()
-      contentControl.tag = `bookmark_${bookmarkName}`
-      contentControl.title = bookmarkName
-      contentControl.appearance = 'Tags'
-
-      // Park the cursor outside the control. A content control grows to swallow
-      // anything inserted while the cursor is inside it, so leaving it there
-      // makes the very next insert become part of the bookmark instead of
-      // following it.
-      contentControl.getRange('After').select()
+      // Native WordApi 1.4 bookmark (replaces legacy ContentControl emulation,
+      // avoids visible tag wrappers and allows nesting with content controls).
+      range.insertBookmark(bookmarkName)
+      range.getRange('End').select()
       await context.sync()
       return `Successfully inserted bookmark: ${bookmarkName}`
     })
@@ -1611,28 +1944,44 @@ export const wordToolExecutors = {
 
   goToBookmark: async (args: any) => {
     const { name } = args
+    const bookmarkName = sanitizeBookmarkName(name)
+    const legacyName = String(name ?? '').trim().replace(/\s+/g, '_')
     return Word.run(async context => {
-      const bookmarkName = name.replace(/\s+/g, '_')
+      // 1. Check native Word bookmarks first (WordApi 1.4)
+      const bookmarkRange = context.document.getBookmarkRangeOrNullObject(bookmarkName)
+      bookmarkRange.load('isNullObject')
+      await context.sync()
+      if (!bookmarkRange.isNullObject) {
+        bookmarkRange.select()
+        await context.sync()
+        return `Successfully navigated to bookmark: ${bookmarkName}`
+      }
+
+      // 2. Fallback: legacy ContentControl-based bookmarks created by older versions
       const contentControls = context.document.contentControls
       contentControls.load('items/tag,items/title')
+      const nativeBookmarks = context.document.body.getRange().getBookmarks()
       await context.sync()
 
       for (const cc of contentControls.items) {
-        if (cc.tag === `bookmark_${bookmarkName}` || cc.title === bookmarkName) {
-          // Select the content, not the control itself: a whole-control
-          // selection includes the container, so replacing or formatting it
-          // would act on the bookmark rather than the text it marks.
+        if (
+          cc.tag === `bookmark_${bookmarkName}` ||
+          cc.tag === `bookmark_${legacyName}` ||
+          cc.title === bookmarkName ||
+          cc.title === legacyName
+        ) {
           cc.getRange('Content').select()
           await context.sync()
           return `Successfully navigated to bookmark: ${bookmarkName}`
         }
       }
 
-      const known = contentControls.items
+      const legacyKnown = contentControls.items
         .filter(cc => cc.tag?.startsWith('bookmark_'))
         .map(cc => cc.tag.slice('bookmark_'.length))
-      return known.length > 0
-        ? `Bookmark not found: ${bookmarkName}. Existing bookmarks: ${known.join(', ')}`
+      const allKnown = Array.from(new Set([...(nativeBookmarks.value ?? []), ...legacyKnown]))
+      return allKnown.length > 0
+        ? `Bookmark not found: ${bookmarkName}. Existing bookmarks: ${allKnown.join(', ')}`
         : `Bookmark not found: ${bookmarkName}. The document has no bookmarks.`
     })
   },
@@ -1645,8 +1994,8 @@ export const wordToolExecutors = {
       await context.sync()
       if ((range.text ?? '').length === 0) {
         throw new Error(
-          'insertContentControl: nothing is selected. A content control must wrap existing ' +
-            'content — select it first with findAndSelectText or selectBetweenText.',
+          'insert_content_control: nothing is selected. A content control must wrap existing ' +
+            'content — select it first with find_and_select_text or select_between_text.',
         )
       }
 
@@ -1665,20 +2014,18 @@ export const wordToolExecutors = {
       // "Click or tap here to enter text." placeholder. Reporting success for
       // that would hide real document corruption, so check what was captured.
       if (sanitizeWordText(contentControl.text ?? '').trim().length === 0 && selectedText.length > 0) {
-        // Remove the stray control rather than leaving the placeholder behind
-        // as document content the next reader would mistake for real text.
         contentControl.delete(false)
         await context.sync()
         throw new Error(
-          `insertContentControl: Word created an empty content control instead of wrapping ` +
+          `insert_content_control: Word created an empty content control instead of wrapping ` +
             `"${selectedText.slice(0, 60)}", so it was removed again. This happens when the ` +
-            `selection is already inside another content control or bookmark — Word cannot nest ` +
-            `them here. Select text that is not already bookmarked and try again.`,
+            `selection is already inside another content control — Word cannot nest ` +
+            `them here. Select text outside existing content controls and try again.`,
         )
       }
 
-      // See insertBookmark: a content control absorbs anything inserted while
-      // the cursor is inside it, so move the cursor past it.
+      // A content control absorbs anything inserted while the cursor is inside
+      // it, so move the cursor past it.
       contentControl.getRange('After').select()
       await context.sync()
       return `Successfully inserted content control: ${title}`
@@ -1687,63 +2034,78 @@ export const wordToolExecutors = {
 
   findText: async (args: any) => {
     const { searchText: rawSearch, matchCase = false } = args
-      const searchText = prepareSearchText(rawSearch)
-      return Word.run(async context => {
-        const { parsed } = await getDocumentParsed(context)
-        const { cleanText, boundaries, hardBreaks } = parsed
-        const CTX = 30
-        const target = matchCase ? searchText : searchText.toLowerCase()
-        const haystack = matchCase ? cleanText : cleanText.toLowerCase()
-        const matches: FindMatch[] = []
+    const searchText = prepareSearchText(rawSearch)
+    return Word.run(async context => {
+      const { body, parsed } = await getDocumentParsed(context)
+      const { cleanText, boundaries, hardBreaks } = parsed
+      const CTX = 30
+      const target = matchCase ? searchText : searchText.toLowerCase()
+      const haystack = matchCase ? cleanText : cleanText.toLowerCase()
+      const matches: FindMatch[] = []
 
-        let pos = 0
-        while (true) {
-          const idx = haystack.indexOf(target, pos)
-          if (idx === -1) break
-          const end = idx + searchText.length - 1
-          let hasBoundaries = false
-          for (let i = idx + 1; i <= end; i++) {
-            if (boundaries[i]) {
-              hasBoundaries = true
-              break
-            }
+      let pos = 0
+      while (true) {
+        const idx = haystack.indexOf(target, pos)
+        if (idx === -1) break
+        const end = idx + searchText.length - 1
+        let hasBoundaries = false
+        for (let i = idx + 1; i <= end; i++) {
+          if (boundaries[i]) {
+            hasBoundaries = true
+            break
           }
-          matches.push({
-            index: idx,
-            contextBefore: sliceToDisplay(cleanText, hardBreaks, Math.max(0, idx - CTX), idx),
-            contextAfter: sliceToDisplay(cleanText, hardBreaks, end + 1, Math.min(cleanText.length, end + 1 + CTX)),
-            hasBoundaries,
-          })
-          pos = idx + 1
         }
+        matches.push({
+          index: idx,
+          contextBefore: sliceToDisplay(cleanText, hardBreaks, Math.max(0, idx - CTX), idx),
+          contextAfter: sliceToDisplay(cleanText, hardBreaks, end + 1, Math.min(cleanText.length, end + 1 + CTX)),
+          hasBoundaries,
+        })
+        pos = idx + 1
+      }
 
-        // Quick check: can body.search resolve these matches?
-        // This tells the LLM upfront whether search_and_replace will succeed.
-        let resolvable = false
-        if (matches.length > 0) {
-          try {
-            const body = context.document.body
+      // Check whether search_and_replace can actually resolve these matches:
+      // short single-segment queries probe body.search directly; multi-segment
+      // or >MAX_SEARCH_LEN queries probe the start/end anchors that
+      // resolveAnchors() will use.
+      let resolvable = false
+      if (matches.length > 0) {
+        try {
+          if (searchText.length <= MAX_SEARCH_LEN && matches.some(m => !m.hasBoundaries)) {
             const probe = body.search(searchText, { matchCase, matchWildcards: false })
             probe.load('items')
             await context.sync()
             resolvable = probe.items.length > 0
-          } catch {
-            resolvable = false
           }
+          if (!resolvable) {
+            const first = matches[0]
+            const anchors = resolveAnchors(cleanText, boundaries, first.index, first.index + searchText.length - 1)
+            const sProbe = body.search(anchors.startAnchor, { matchCase: false, matchWildcards: false })
+            const eProbe = anchors.isSingle
+              ? null
+              : body.search(anchors.endAnchor, { matchCase: false, matchWildcards: false })
+            sProbe.load('items')
+            eProbe?.load('items')
+            await context.sync()
+            resolvable = sProbe.items.length > 0 && (eProbe === null || eProbe.items.length > 0)
+          }
+        } catch {
+          resolvable = false
         }
+      }
 
-        return JSON.stringify(
-          {
-            searchText,
-            matchCount: matches.length,
-            found: matches.length > 0,
-            resolvable,
-            matches,
-          },
-          null,
-          2,
-        )
-      })
+      return JSON.stringify(
+        {
+          searchText,
+          matchCount: matches.length,
+          found: matches.length > 0,
+          resolvable,
+          matches,
+        },
+        null,
+        2,
+      )
+    })
   },
 
   findAndSelectText: async (args: any) => {
@@ -1920,7 +2282,7 @@ export const wordToolExecutors = {
     const { style } = args
     return Word.run(async context => {
       const range = context.document.getSelection()
-      range.styleBuiltIn = style as Word.BuiltInStyleName
+      applyStyleToTarget(range, style)
       await context.sync()
       return `Successfully applied style: ${style}`
     })
@@ -1937,6 +2299,462 @@ export const wordToolExecutors = {
       commentObj.load('authorName')
       await context.sync()
       return `Comment added by ${commentObj.authorName}: "${comment}"`
+    })
+  },
+
+  // --- Tier 3: Structural Read Tools ---
+
+  getDocumentOutline: async () => {
+    return Word.run(async context => {
+      const body = context.document.body
+      const paragraphs = body.paragraphs
+      paragraphs.load('items/text,items/styleBuiltIn,items/style,items/isListItem')
+      const tables = body.tables
+      tables.load('items/rowCount,items/isUniform,items/rows/items/cellCount')
+      const sections = context.document.sections
+      sections.load('items')
+
+      const canReadComments = isWordApiSupported('WordApi', '1.4')
+      const canReadFootnotes = isWordApiSupported('WordApi', '1.5')
+      const canReadTracked = isWordApiSupported('WordApi', '1.6')
+
+      const comments = canReadComments ? body.getComments() : null
+      comments?.load('items/resolved')
+      const footnotes = canReadFootnotes ? body.footnotes : null
+      footnotes?.load('items')
+      const tracked = canReadTracked ? body.getTrackedChanges() : null
+      tracked?.load('items')
+
+      await context.sync()
+
+      const headings: { paragraphIndex: number; level: number; style: string; text: string }[] = []
+      let listItemCount = 0
+
+      paragraphs.items.forEach((p, idx) => {
+        if (p.isListItem) listItemCount++
+        const sb = String(p.styleBuiltIn ?? '')
+        const headingMatch = sb.match(/^Heading(\d)$/)
+        const isTitle = sb === 'Title' || sb === 'Subtitle'
+        const localizedHeading = !headingMatch && !isTitle ? String(p.style ?? '').match(/^Heading\s*(\d)$/i) : null
+
+        if (headingMatch || isTitle || localizedHeading) {
+          const text = sanitizeWordText(p.text ?? '').trim()
+          if (text.length > 0) {
+            const level = headingMatch
+              ? Number(headingMatch[1])
+              : localizedHeading
+                ? Number(localizedHeading[1])
+                : sb === 'Title'
+                  ? 0
+                  : 1
+            headings.push({
+              paragraphIndex: idx,
+              level,
+              style: sb && sb !== 'Other' ? sb : p.style,
+              text,
+            })
+          }
+        }
+      })
+
+      const tableSummaries = tables.items.map((t, idx) => ({
+        index: idx,
+        rowCount: t.rowCount,
+        columnCount: t.rows.items[0]?.cellCount ?? 0,
+        isUniform: t.isUniform,
+      }))
+
+      const outline: Record<string, unknown> = {
+        paragraphCount: paragraphs.items.length,
+        listItemCount,
+        sectionCount: sections.items.length,
+        headings,
+        tables: tableSummaries,
+      }
+      if (comments) {
+        outline.commentCount = comments.items.length
+        outline.openCommentCount = comments.items.filter(c => !c.resolved).length
+      }
+      if (footnotes) {
+        outline.footnoteCount = footnotes.items.length
+      }
+      if (tracked) {
+        outline.trackedChangeCount = tracked.items.length
+      }
+
+      return JSON.stringify(outline, null, 2)
+    })
+  },
+
+  getComments: async (args: any) => {
+    const { includeResolved = true } = args ?? {}
+    return Word.run(async context => {
+      const comments = context.document.body.getComments()
+      comments.load(
+        'items/id,items/authorName,items/content,items/creationDate,items/resolved,' +
+          'items/replies/items/authorName,items/replies/items/content,items/replies/items/creationDate',
+      )
+      await context.sync()
+
+      const filtered = includeResolved ? comments.items : comments.items.filter(c => !c.resolved)
+      const anchorRanges = filtered.map(c => {
+        const r = c.getRange()
+        r.load('text')
+        return r
+      })
+      if (anchorRanges.length > 0) await context.sync()
+
+      const items = filtered.map((c, idx) => ({
+        id: c.id,
+        authorName: c.authorName,
+        creationDate: c.creationDate ? new Date(c.creationDate).toISOString() : null,
+        resolved: c.resolved,
+        anchoredText: sanitizeWordText(anchorRanges[idx]?.text ?? '').trim(),
+        content: sanitizeWordText(c.content ?? ''),
+        replies: (c.replies?.items ?? []).map(rep => ({
+          authorName: rep.authorName,
+          creationDate: rep.creationDate ? new Date(rep.creationDate).toISOString() : null,
+          content: sanitizeWordText(rep.content ?? ''),
+        })),
+      }))
+
+      return JSON.stringify({ commentCount: items.length, comments: items }, null, 2)
+    })
+  },
+
+  getTrackedChanges: async () => {
+    if (!isWordApiSupported('WordApi', '1.6')) {
+      throw new Error('get_tracked_changes requires WordApi 1.6, which is not supported by this version of Word.')
+    }
+    return Word.run(async context => {
+      const tracked = context.document.body.getTrackedChanges()
+      tracked.load('items/author,items/date,items/type,items/text')
+      await context.sync()
+
+      const changes = tracked.items.map((tc, index) => ({
+        index,
+        author: tc.author,
+        date: tc.date ? new Date(tc.date).toISOString() : null,
+        type: tc.type,
+        text: sanitizeWordText(tc.text ?? ''),
+      }))
+
+      return JSON.stringify({ trackedChangeCount: changes.length, changes }, null, 2)
+    })
+  },
+
+  getTableContent: async (args: any) => {
+    const { tableIndex } = args
+    if (!Number.isInteger(tableIndex) || tableIndex < 0) {
+      throw new Error(`get_table_content: "tableIndex" must be a non-negative integer (got ${tableIndex}).`)
+    }
+    return Word.run(async context => {
+      const tables = context.document.body.tables
+      tables.load('items')
+      await context.sync()
+
+      if (tableIndex >= tables.items.length) {
+        throw new Error(
+          `get_table_content: tableIndex ${tableIndex} out of range (document has ${tables.items.length} table(s)).`,
+        )
+      }
+
+      const table = tables.items[tableIndex]
+      table.load(['rowCount', 'isUniform', 'headerRowCount'])
+      table.rows.load('items/cells/items/value')
+      await context.sync()
+
+      const rows = table.rows.items.map(row =>
+        row.cells.items.map(cell => sanitizeWordText(cell.value ?? '').trim()),
+      )
+
+      return JSON.stringify(
+        {
+          tableIndex,
+          rowCount: table.rowCount,
+          isUniform: table.isUniform,
+          headerRowCount: table.headerRowCount,
+          rows,
+        },
+        null,
+        2,
+      )
+    })
+  },
+
+  getHeadersFootersFootnotes: async () => {
+    return Word.run(async context => {
+      const sections = context.document.sections
+      sections.load('items')
+      await context.sync()
+
+      const hfHandles = sections.items.map(sec => {
+        const header = sec.getHeader(Word.HeaderFooterType.primary)
+        const footer = sec.getFooter(Word.HeaderFooterType.primary)
+        header.load('text')
+        footer.load('text')
+        return { header, footer }
+      })
+
+      const canReadFootnotes = isWordApiSupported('WordApi', '1.5')
+      const footnotes = canReadFootnotes ? context.document.body.footnotes : null
+      footnotes?.load('items/body/text')
+
+      await context.sync()
+
+      const sectionData = hfHandles.map((hf, index) => ({
+        index,
+        header: sanitizeWordText(hf.header.text ?? '').trim(),
+        footer: sanitizeWordText(hf.footer.text ?? '').trim(),
+      }))
+
+      const result: Record<string, unknown> = {
+        sectionCount: sectionData.length,
+        sections: sectionData,
+      }
+      if (footnotes) {
+        result.footnotes = footnotes.items.map((fn, index) => ({
+          index,
+          text: sanitizeWordText(fn.body?.text ?? '').trim(),
+        }))
+      }
+
+      return JSON.stringify(result, null, 2)
+    })
+  },
+
+  // --- Tier 3: Review, Table & Extras Write Tools ---
+
+  manageComment: async (args: any) => {
+    const { action, commentId, replyText } = args
+    const validActions = new Set(['reply', 'resolve', 'reopen', 'delete'])
+    if (!validActions.has(action)) {
+      throw new Error(`manage_comment: unsupported action "${action}". Use "reply", "resolve", "reopen", or "delete".`)
+    }
+    if (!commentId || typeof commentId !== 'string') {
+      throw new Error('manage_comment: "commentId" must be a non-empty string (get IDs from get_comments).')
+    }
+    if (action === 'reply' && (!replyText || !String(replyText).trim())) {
+      throw new Error('manage_comment: "replyText" is required when action is "reply".')
+    }
+
+    return Word.run(async context => {
+      const comments = context.document.body.getComments()
+      comments.load('items/id,items/resolved')
+      await context.sync()
+
+      const target = comments.items.find(c => c.id === commentId)
+      if (!target) {
+        const ids = comments.items.map(c => c.id)
+        throw new Error(
+          ids.length > 0
+            ? `manage_comment: comment "${commentId}" not found. Existing comment IDs: ${ids.join(', ')}`
+            : `manage_comment: comment "${commentId}" not found. The document has no comments.`,
+        )
+      }
+
+      if (action === 'reply') {
+        target.reply(stripMarkdown(String(replyText)))
+      } else if (action === 'resolve') {
+        target.resolved = true
+      } else if (action === 'reopen') {
+        target.resolved = false
+      } else if (action === 'delete') {
+        target.delete()
+      }
+
+      await context.sync()
+      return `Successfully performed "${action}" on comment ${commentId}`
+    })
+  },
+
+  manageTrackedChanges: async (args: any) => {
+    const { action, index } = args
+    if (!isWordApiSupported('WordApi', '1.6')) {
+      throw new Error('manage_tracked_changes requires WordApi 1.6, which is not supported by this version of Word.')
+    }
+    const validActions = new Set(['accept', 'reject', 'accept_all', 'reject_all'])
+    if (!validActions.has(action)) {
+      throw new Error(
+        `manage_tracked_changes: unsupported action "${action}". Use "accept", "reject", "accept_all", or "reject_all".`,
+      )
+    }
+
+    return Word.run(async context => {
+      const tracked = context.document.body.getTrackedChanges()
+      tracked.load('items')
+      await context.sync()
+
+      const count = tracked.items.length
+      if (count === 0) {
+        return 'No tracked changes found in document'
+      }
+
+      if (action === 'accept_all' || action === 'reject_all') {
+        for (let i = count - 1; i >= 0; i--) {
+          if (action === 'accept_all') tracked.items[i].accept()
+          else tracked.items[i].reject()
+        }
+        await context.sync()
+        return `Successfully ${action === 'accept_all' ? 'accepted' : 'rejected'} all ${count} tracked change(s)`
+      }
+
+      if (!Number.isInteger(index) || index < 0 || index >= count) {
+        throw new Error(
+          `manage_tracked_changes: "index" must be an integer between 0 and ${count - 1} (got ${index}).`,
+        )
+      }
+
+      if (action === 'accept') tracked.items[index].accept()
+      else tracked.items[index].reject()
+
+      await context.sync()
+      return `Successfully ${action === 'accept' ? 'accepted' : 'rejected'} tracked change #${index}`
+    })
+  },
+
+  editTable: async (args: any) => {
+    const { tableIndex, action, row, column, text, values, location = 'End' } = args
+    if (!Number.isInteger(tableIndex) || tableIndex < 0) {
+      throw new Error(`edit_table: "tableIndex" must be a non-negative integer (got ${tableIndex}).`)
+    }
+    const validActions = new Set(['set_cell', 'add_row', 'delete_row'])
+    if (!validActions.has(action)) {
+      throw new Error(`edit_table: unsupported action "${action}". Use "set_cell", "add_row", or "delete_row".`)
+    }
+
+    return Word.run(async context => {
+      const tables = context.document.body.tables
+      tables.load('items')
+      await context.sync()
+
+      if (tableIndex >= tables.items.length) {
+        throw new Error(
+          `edit_table: tableIndex ${tableIndex} out of range (document has ${tables.items.length} table(s)).`,
+        )
+      }
+
+      const table = tables.items[tableIndex]
+      table.load(['rowCount', 'isUniform'])
+      table.rows.load('items/cellCount')
+      await context.sync()
+
+      if (action === 'set_cell') {
+        if (!Number.isInteger(row) || row < 0 || row >= table.rowCount) {
+          throw new Error(`edit_table: "row" must be between 0 and ${table.rowCount - 1} (got ${row}).`)
+        }
+        const rowCellCount = table.rows.items[row]?.cellCount ?? 0
+        if (!Number.isInteger(column) || column < 0 || column >= rowCellCount) {
+          throw new Error(`edit_table: "column" must be between 0 and ${rowCellCount - 1} (got ${column}).`)
+        }
+        const cell = table.getCell(row, column)
+        cell.value = normalizeLineBreaks(stripMarkdown(String(text ?? '')))
+        await context.sync()
+        return `Updated table ${tableIndex} cell (${row}, ${column})`
+      }
+
+      if (action === 'add_row') {
+        const colCount = table.rows.items[table.rows.items.length - 1]?.cellCount ?? 1
+        const normalizedRow = Array.from({ length: colCount }, (_, c) => {
+          const v = Array.isArray(values) ? values[c] : ''
+          return v === null || v === undefined ? '' : normalizeLineBreaks(stripMarkdown(String(v)))
+        })
+        const insertLoc = location === 'Start' ? Word.InsertLocation.start : Word.InsertLocation.end
+        table.addRows(insertLoc, 1, [normalizedRow])
+        await context.sync()
+        return `Added row at ${insertLoc} of table ${tableIndex}`
+      }
+
+      // delete_row
+      if (!Number.isInteger(row) || row < 0 || row >= table.rowCount) {
+        throw new Error(`edit_table: "row" must be between 0 and ${table.rowCount - 1} (got ${row}).`)
+      }
+      table.deleteRows(row, 1)
+      await context.sync()
+      return `Deleted row ${row} from table ${tableIndex}`
+    })
+  },
+
+  insertFootnote: async (args: any) => {
+    const { text: rawText } = args
+    if (!isWordApiSupported('WordApi', '1.5')) {
+      throw new Error('insert_footnote requires WordApi 1.5, which is not supported by this version of Word.')
+    }
+    const cleanText = normalizeLineBreaks(stripMarkdown(String(rawText ?? ''))).trim()
+    if (!cleanText) {
+      throw new Error('insert_footnote: "text" must be a non-empty string.')
+    }
+    return Word.run(async context => {
+      const range = context.document.getSelection()
+      range.insertFootnote(cleanText)
+      await context.sync()
+      return 'Successfully inserted footnote'
+    })
+  },
+
+  insertHyperlink: async (args: any) => {
+    const { url: rawUrl, text: rawText } = args
+    const url = String(rawUrl ?? '').trim()
+    if (!/^(https?:\/\/|mailto:)/i.test(url)) {
+      throw new Error(`insert_hyperlink: "url" must start with http://, https://, or mailto: (got "${url}").`)
+    }
+    return Word.run(async context => {
+      const selection = context.document.getSelection()
+      selection.load('text')
+      await context.sync()
+      const hasSelection = (selection.text ?? '').length > 0
+
+      if (rawText !== undefined && String(rawText).trim().length > 0) {
+        const displayText = normalizeLineBreaks(stripMarkdown(String(rawText))).replace(/\n+/g, ' ')
+        const inserted = selection.insertText(
+          displayText,
+          hasSelection ? Word.InsertLocation.replace : Word.InsertLocation.end,
+        )
+        inserted.hyperlink = url
+        inserted.getRange('End').select()
+      } else {
+        if (!hasSelection) {
+          throw new Error(
+            'insert_hyperlink: nothing is selected and no "text" was provided. Select text first or pass "text".',
+          )
+        }
+        selection.hyperlink = url
+      }
+
+      await context.sync()
+      return `Successfully inserted hyperlink to ${url}`
+    })
+  },
+
+  setHeaderFooter: async (args: any) => {
+    const { target, text: rawText, sectionIndex = 0 } = args
+    if (target !== 'header' && target !== 'footer') {
+      throw new Error(`set_header_footer: "target" must be "header" or "footer" (got "${target}").`)
+    }
+    if (!Number.isInteger(sectionIndex) || sectionIndex < 0) {
+      throw new Error(`set_header_footer: "sectionIndex" must be a non-negative integer (got ${sectionIndex}).`)
+    }
+    const cleanText = normalizeLineBreaks(stripMarkdown(String(rawText ?? '')))
+    return Word.run(async context => {
+      const sections = context.document.sections
+      sections.load('items')
+      await context.sync()
+      if (sectionIndex >= sections.items.length) {
+        throw new Error(
+          `set_header_footer: sectionIndex ${sectionIndex} out of range (document has ${sections.items.length} section(s)).`,
+        )
+      }
+      const section = sections.items[sectionIndex]
+      const hfBody =
+        target === 'header'
+          ? section.getHeader(Word.HeaderFooterType.primary)
+          : section.getFooter(Word.HeaderFooterType.primary)
+      hfBody.clear()
+      if (cleanText.length > 0) {
+        hfBody.insertText(cleanText, Word.InsertLocation.start)
+      }
+      await context.sync()
+      return `Successfully updated primary ${target} for section ${sectionIndex}`
     })
   },
 }

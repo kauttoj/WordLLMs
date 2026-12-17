@@ -35,15 +35,25 @@ def get_document_content() -> str:
 
     Formatting is NOT included: bullets, numbering, list nesting, styles, fonts, colours,
     page breaks and images are all invisible here. Two paragraphs read identically whether
-    or not they are list items. Do not use this tool to verify formatting -- it cannot show it.
+    or not they are list items. Use get_document_outline to inspect headings and structure.
     """
     _client_only()
 
 
 @tool
 def get_document_properties() -> str:
-    """Get document statistics: paragraph count, word count, and character count.
-    Counts include empty paragraphs. Page count is not available.
+    """Get document statistics and metadata: paragraph count, word count, character count,
+    page count (on Word desktop), and document metadata (title, author, subject, keywords) when set.
+    Counts include empty paragraphs.
+    """
+    _client_only()
+
+
+@tool
+def get_document_outline() -> str:
+    """Get the structural outline of the document: all headings (with paragraph index, level, style, and text),
+    paragraph/list/section counts, table summaries, and counts of comments, footnotes, and tracked changes.
+    Use this first on long documents to navigate structure cheaply before reading full text.
     """
     _client_only()
 
@@ -51,7 +61,9 @@ def get_document_properties() -> str:
 @tool
 def get_range_info() -> str:
     """Get information about the current selection: whether anything is selected (hasSelection),
-    the selected text, the paragraph style, and the character formatting.
+    the selected text, paragraph style (both display name and styleBuiltIn), character formatting
+    (font, size, bold, italic, underline, strikeThrough, subscript, superscript, color, highlightColor),
+    and paragraph layout (isListItem, alignment, lineSpacing, spacing, indents).
     When nothing is selected the formatting describes the cursor position.
     """
     _client_only()
@@ -59,8 +71,49 @@ def get_range_info() -> str:
 
 @tool
 def get_table_info() -> str:
-    """Get information about tables in the document: how many there are, and each one's row and column counts.
-    Cell contents are not returned -- use get_document_content for those.
+    """Get information about tables in the document: how many there are, each one's row and column counts,
+    and whether each table has a uniform grid (handles merged cells safely).
+    Use get_table_content to read a specific table's cells.
+    """
+    _client_only()
+
+
+@tool
+def get_table_content(tableIndex: int) -> str:
+    """Read all cell contents of a specific table as a 2D array of strings (rows x cells).
+    Safely handles both uniform and merged-cell tables.
+
+    Args:
+        tableIndex: 0-based index of the table (from get_table_info or get_document_outline).
+    """
+    _client_only()
+
+
+@tool
+def get_comments(includeResolved: bool = True) -> str:
+    """Read review comments in the document body, including comment IDs, author, creation date,
+    resolved state, anchored document text, comment body, and reply threads.
+    Use the returned comment IDs with manage_comment to reply, resolve, reopen, or delete.
+
+    Args:
+        includeResolved: Include resolved comments (default: true). Set false for open comments only.
+    """
+    _client_only()
+
+
+@tool
+def get_tracked_changes() -> str:
+    """List pending tracked changes (revisions) in the document body, with each change's index,
+    author, date, type (Added, Deleted, Formatted), and text. Requires WordApi 1.6.
+    Use the returned index with manage_tracked_changes to accept or reject individual revisions.
+    """
+    _client_only()
+
+
+@tool
+def get_headers_footers_footnotes() -> str:
+    """Read the primary header and footer text of every section in the document,
+    plus all footnotes in the document body (when supported by Word).
     """
     _client_only()
 
@@ -80,6 +133,8 @@ def find_text(searchText: str, matchCase: bool = False) -> str:
     """
     _client_only()
 
+
+# --- Selection / Navigation Tools ---
 
 @tool
 def find_and_select_text(searchText: str, matchCase: bool = False) -> str:
@@ -108,6 +163,28 @@ def select_between_text(startText: str, endText: str, matchCase: bool = False) -
 
     Returns:
         JSON string with success status and message.
+    """
+    _client_only()
+
+
+@tool
+def select_text(scope: str) -> str:
+    """Select a standard document region or move the cursor to the start/end of the document.
+
+    Args:
+        scope: One of "All" (select entire document body), "Paragraph" (select the cursor's current paragraph),
+            "Start" (move cursor to the start of the document), or "End" (move cursor to the end of the document).
+    """
+    _client_only()
+
+
+@tool
+def go_to_bookmark(name: str) -> str:
+    """Select the text marked by a Word bookmark (created either by the user or via insert_bookmark),
+    so it can be read, formatted or replaced. If the bookmark does not exist the reply lists the bookmarks that do.
+
+    Args:
+        name: The name of the bookmark to navigate to.
     """
     _client_only()
 
@@ -163,7 +240,7 @@ def append_text(text: str, keepStyle: bool = False) -> str:
 
 @tool
 def insert_paragraph(text: str, location: str = "After", style: Optional[str] = None) -> str:
-    """Insert one or more whole paragraphs. Use the style parameter for headings, quotes, etc.
+    """Insert one or more whole paragraphs. Use the style parameter for headings, quotes, or custom template styles.
     Do not use markdown. The cursor advances to the last inserted paragraph, so consecutive
     calls produce correct top-to-bottom order.
 
@@ -174,7 +251,7 @@ def insert_paragraph(text: str, location: str = "After", style: Optional[str] = 
     Args:
         text: The paragraph text. Use \\n to insert several paragraphs at once.
         location: "After" (default, after the cursor's paragraph), "Before", "Start" (start of doc), or "End" (end of doc).
-        style: Optional built-in style: Normal, Heading1, Heading2, Heading3, Heading4, Quote, IntenseQuote, Title, Subtitle.
+        style: Optional built-in style (Normal, Heading1..Heading9, Quote, IntenseQuote, Title, Subtitle, NoSpacing, Caption) or any custom style name present in the document.
     """
     _client_only()
 
@@ -190,8 +267,8 @@ def delete_text() -> str:
 @tool
 def search_and_replace(searchText: str, replaceText: str, matchCase: bool = False, keepStyle: bool = False) -> str:
     """Search the whole document and replace every occurrence. This is the preferred tool for targeted edits -- use it for proofreading fixes, correcting typos, grammar, or any task that changes specific words or phrases.
-    Replacements are recorded as tracked changes. The reply states how many occurrences were
-    replaced, and how many were found but could not be addressed.
+    Replacements are recorded as tracked changes. Handles queries over 255 characters automatically.
+    The reply states how many occurrences were replaced, and how many were found but could not be addressed.
 
     Args:
         searchText: The exact text to find (must match document content precisely, on a single line).
@@ -222,6 +299,9 @@ def format_text(
     bold: Optional[bool] = None,
     italic: Optional[bool] = None,
     underline: Optional[str] = None,
+    strikeThrough: Optional[bool] = None,
+    subscript: Optional[bool] = None,
+    superscript: Optional[bool] = None,
     fontSize: Optional[float] = None,
     fontName: Optional[str] = None,
     fontColor: Optional[str] = None,
@@ -233,18 +313,22 @@ def format_text(
         bold: Make text bold.
         italic: Make text italic.
         underline: Underline style: None, Single, Double, Dotted, Thick, or Wave.
+        strikeThrough: Apply or remove strikethrough.
+        subscript: Apply or remove subscript.
+        superscript: Apply or remove superscript.
         fontSize: Font size in points.
         fontName: Font family name (e.g., "Arial", "Times New Roman", "Calibri", "Consolas").
         fontColor: Font color as hex (e.g., "#FF0000" for red).
-        highlightColor: Highlight color: Yellow, Green, Cyan, Pink, Blue, Red, DarkBlue, Teal, Lime, Purple, Orange, White, or Black.
+        highlightColor: Highlight color: Yellow, Lime, Turquoise, Pink, Blue, Red, DarkBlue, Teal, Green, Purple, DarkRed, Olive, Gray, LightGray, Black, or "None" to remove highlight.
     """
     _client_only()
 
 
 @tool
 def clear_formatting() -> str:
-    """Reset the selected text to the Normal style with no bold, italic, underline, strikethrough, subscript, superscript or highlight.
-    Font name, size and colour follow the Normal style. Requires a selection.
+    """Reset the selected text to plain Normal formatting, removing direct character formatting
+    (bold, italic, underline, strikethrough, subscript, superscript, highlight) and on Word desktop
+    also clearing direct paragraph formatting. Requires a selection.
     """
     _client_only()
 
@@ -276,10 +360,10 @@ def set_paragraph_format(
 
 @tool
 def set_style(style: str) -> str:
-    """Apply a built-in Word style to the currently selected text or paragraphs.
+    """Apply a built-in or custom Word style to the currently selected text or paragraphs.
 
     Args:
-        style: The built-in style: Normal, Heading1, Heading2, Heading3, Heading4, Title, Subtitle, Quote, IntenseQuote, ListParagraph, or NoSpacing.
+        style: A built-in style name (Normal, Heading1..Heading9, Title, Subtitle, Quote, IntenseQuote, ListParagraph, NoSpacing, Caption) or any custom style name present in the document.
     """
     _client_only()
 
@@ -301,15 +385,41 @@ def insert_table(rows: int, columns: int, data: Optional[list[list[str]]] = None
 
 
 @tool
-def insert_list(items: list[str], listType: str) -> str:
+def edit_table(
+    tableIndex: int,
+    action: str,
+    row: Optional[int] = None,
+    column: Optional[int] = None,
+    text: Optional[str] = None,
+    values: Optional[list[str]] = None,
+    location: str = "End",
+) -> str:
+    """Edit an existing table directly by index: update a cell, add a row, or delete a row.
+    Prefer this over search_and_replace when modifying structured table data.
+
+    Args:
+        tableIndex: 0-based index of the table (from get_table_info or get_document_outline).
+        action: One of "set_cell", "add_row", or "delete_row".
+        row: 0-based row index (required for "set_cell" and "delete_row").
+        column: 0-based column index (required for "set_cell").
+        text: New cell text (used by "set_cell").
+        values: Optional list of cell values for the new row (used by "add_row").
+        location: Where to add the row: "End" (default) or "Start" (used by "add_row").
+    """
+    _client_only()
+
+
+@tool
+def insert_list(items: list[str], listType: str, levels: Optional[list[int]] = None) -> str:
     """Insert a bulleted or numbered list after the paragraph the cursor is in.
     The list is always a new top-level list: numbering restarts at 1 and it is never nested
-    inside a list above it. The cursor is moved past the last item afterwards.
-    One call per list -- call it again for a second list rather than trying to extend one.
+    inside a list above it. Optionally pass `levels` for nested sub-items. The cursor is moved
+    past the last item afterwards. One call per list.
 
     Args:
         items: Array of list item texts, one per item. Do not include bullets or numbers in the text.
         listType: Type of list: "bullet" or "number".
+        levels: Optional array of 0-based nesting levels (0 = top level, 1 = sub-item, etc.), same length as items.
     """
     _client_only()
 
@@ -348,37 +458,13 @@ def insert_image(imageUrl: str, width: Optional[float] = None, height: Optional[
     _client_only()
 
 
-# --- Selection / Navigation Tools ---
-
-@tool
-def select_text(scope: str) -> str:
-    """Select the entire document body. The only supported scope is "All".
-
-    Args:
-        scope: What to select: "All" for entire document.
-    """
-    _client_only()
-
-
 @tool
 def insert_bookmark(name: str) -> str:
-    """Mark the currently selected text with a named bookmark so it can be found again with go_to_bookmark.
-    Requires a selection -- a bookmark wraps existing text and cannot be placed at a bare cursor.
-    The cursor is moved past the bookmark afterwards, so later insertions do not get pulled inside it.
+    """Mark the currently selected text with a native Word bookmark so it can be found again with go_to_bookmark.
+    Requires a selection -- a bookmark wraps existing text. The cursor is moved to the end of the range afterwards.
 
     Args:
-        name: The name of the bookmark. Must be unique; any spaces are replaced with underscores.
-    """
-    _client_only()
-
-
-@tool
-def go_to_bookmark(name: str) -> str:
-    """Select the text previously marked by insert_bookmark, so it can be read, formatted or replaced.
-    If the bookmark does not exist the reply lists the bookmarks that do.
-
-    Args:
-        name: The name of the bookmark to navigate to.
+        name: The name of the bookmark. Letters, digits, and underscores only (max 40 chars; spaces are converted to underscores).
     """
     _client_only()
 
@@ -387,8 +473,8 @@ def go_to_bookmark(name: str) -> str:
 def insert_content_control(title: str, tag: Optional[str] = None, appearance: str = "BoundingBox") -> str:
     """Wrap the current selection in a content control -- a named container marking a region of the document.
     Requires a selection. The cursor is moved past the control afterwards, so later insertions do not get pulled inside it.
-    The selection must not already be inside another content control or a bookmark: Word cannot nest them and
-    the call fails rather than leaving an empty control behind. Move the selection elsewhere first.
+    The selection must not already be inside another content control: Word cannot nest them and
+    the call fails rather than leaving an empty control behind.
 
     Args:
         title: The title of the content control.
@@ -409,11 +495,69 @@ def insert_comment(comment: str) -> str:
     _client_only()
 
 
+@tool
+def manage_comment(action: str, commentId: str, replyText: Optional[str] = None) -> str:
+    """Reply to, resolve, reopen, or delete an existing review comment by its ID (obtain IDs from get_comments).
+
+    Args:
+        action: One of "reply", "resolve", "reopen", or "delete".
+        commentId: The comment ID returned by get_comments.
+        replyText: Reply text (required when action is "reply").
+    """
+    _client_only()
+
+
+@tool
+def manage_tracked_changes(action: str, index: Optional[int] = None) -> str:
+    """Accept or reject tracked changes (revisions) in the document body. Requires WordApi 1.6.
+    Use get_tracked_changes first to inspect revisions and obtain indices.
+
+    Args:
+        action: One of "accept", "reject", "accept_all", or "reject_all".
+        index: 0-based revision index from get_tracked_changes (required for "accept" and "reject").
+    """
+    _client_only()
+
+
+@tool
+def insert_footnote(text: str) -> str:
+    """Insert a footnote anchored at the current cursor position or selection. Requires WordApi 1.5.
+
+    Args:
+        text: The plain text content of the footnote.
+    """
+    _client_only()
+
+
+@tool
+def insert_hyperlink(url: str, text: Optional[str] = None) -> str:
+    """Turn the currently selected text into a hyperlink, or insert new linked text at the cursor.
+
+    Args:
+        url: The destination URL (must start with http://, https://, or mailto:).
+        text: Optional display text to insert as the hyperlink. If omitted, links the currently selected text.
+    """
+    _client_only()
+
+
+@tool
+def set_header_footer(target: str, text: str, sectionIndex: int = 0) -> str:
+    """Set or replace the primary header or footer text for a document section.
+
+    Args:
+        target: Either "header" or "footer".
+        text: The plain text to place in the header or footer (empty string clears it).
+        sectionIndex: 0-based section index (default: 0, the first section).
+    """
+    _client_only()
+
+
 # --- Registry ---
 
 READ_TOOLS = [
     get_selected_text, get_document_content, get_document_properties,
-    get_range_info, get_table_info, find_text,
+    get_document_outline, get_range_info, get_table_info, get_table_content,
+    get_comments, get_tracked_changes, get_headers_footers_footnotes, find_text,
 ]
 SELECT_TOOLS = [
     find_and_select_text, select_between_text, select_text, go_to_bookmark,
@@ -422,8 +566,10 @@ WRITE_TOOLS = [
     insert_text, replace_selected_text, append_text, insert_paragraph,
     delete_text, search_and_replace, search_and_replace_in_selection,
     format_text, clear_formatting, set_paragraph_format, set_style,
-    insert_table, insert_list, insert_page_break, insert_image,
+    insert_table, edit_table, insert_list, insert_page_break, insert_image,
     insert_bookmark, insert_content_control, insert_comment,
+    manage_comment, manage_tracked_changes, insert_footnote,
+    insert_hyperlink, set_header_footer,
 ]
 
 CLIENT_TOOLS = READ_TOOLS + SELECT_TOOLS + WRITE_TOOLS
@@ -433,6 +579,6 @@ CLIENT_TOOL_CATEGORY = {
     for t in ts
 }
 
-# Hard-coding 28 is deliberate: a tool added later must be a conscious edit
+# Hard-coding 39 is deliberate: a tool added later must be a conscious edit
 # here, not a silent slip. Update the number in the same commit that adds a tool.
-assert len(CLIENT_TOOL_CATEGORY) == len(CLIENT_TOOLS) == 28
+assert len(CLIENT_TOOL_CATEGORY) == len(CLIENT_TOOLS) == 39

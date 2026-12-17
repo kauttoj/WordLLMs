@@ -61,7 +61,7 @@ const PROFILE_SETTING_KEYS = new Set<string>([
   'togetheraiAPIKey', 'togetheraiReasoningEffort', 'togetheraiTemperature', 'togetheraiMaxContextTokens',
   'togetheraiModel', 'togetheraiCustomModel', 'togetheraiCustomModels',
   // Tool prefs + MCP + multiagent
-  'enabledWordTools', 'enabledGeneralTools', 'enabledMcpTools', 'knownMcpTools',
+  'enabledWordTools', 'knownWordTools', 'enabledGeneralTools', 'enabledMcpTools', 'knownMcpTools',
   'multiAgentConfig',
 ])
 
@@ -71,7 +71,7 @@ const JSON_ENCODED_KEYS = new Set<string>([
   'customModels', 'anthropicCustomModels', 'azureCustomModels',
   'geminiCustomModels', 'ollamaCustomModels', 'groqCustomModels',
   'lmstudioCustomModels', 'togetheraiCustomModels',
-  'enabledWordTools', 'enabledGeneralTools', 'enabledMcpTools', 'knownMcpTools',
+  'enabledWordTools', 'knownWordTools', 'enabledGeneralTools', 'enabledMcpTools', 'knownMcpTools',
   'multiAgentConfig', 'quickActionSlots', 'systemPromptPresets',
 ])
 

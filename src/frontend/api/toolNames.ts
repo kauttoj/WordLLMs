@@ -3,7 +3,7 @@
  * Leaf module: must not import anything, so it can be shared by
  * `toolManifest.ts` and `backend.ts` without creating a circular import.
  *
- * All 28 Word tools are exact camelCase<->snake_case pairs (e.g. `insertText`
+ * All 39 Word tools are exact camelCase<->snake_case pairs (e.g. `insertText`
  * <-> `insert_text`), so a single regex handles them. Only the 4 general
  * tools (web search, fetch, date, calculator) have irregular names and need
  * an explicit table.
