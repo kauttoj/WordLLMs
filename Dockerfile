@@ -1,7 +1,7 @@
 # ============================
 # Stage 1: Build the Vue frontend
 # ============================
-FROM node:22.21.1-alpine3.22 AS build-stage
+FROM node:22-alpine AS build-stage
 WORKDIR /app
 
 COPY package.json yarn.lock ./

@@ -34,13 +34,27 @@ export const availableAPIs: IStringKeyMap = {
 }
 
 // OpenAI API available models
-export const availableModels: string[] = ['gpt-5.5', 'gpt-5.4-pro', 'gpt-5.4-mini', 'gpt-5.4', 'gpt-4.1']
+export const availableModels: string[] = [
+  'gpt-6.3-astra',
+  'gpt-6.2-astra',
+  'gpt-6.2-sol',
+  'gpt-6-luna',
+  'gpt-5.5',
+  'gpt-5.4-mini',
+  'gpt-4.1',
+]
 
-// Gemini API 可用的模型
-export const availableModelsForGemini: string[] = ['gemini-3.1-pro-preview', 'gemini-3-flash-preview']
+// Gemini API available models
+export const availableModelsForGemini: string[] = [
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-4-hydrogen',
+  'gemini-3.1-pro-preview',
+  'gemini-3-flash-preview',
+]
 
 // Ollama API 可用的模型
-export const availableModelsForOllama: string[] = ['qwen3:latest', 'llama4:latest']
+export const availableModelsForOllama: string[] = ['qwen4:latest', 'qwen3:latest', 'llama4:latest']
 
 export const availableModelsForGroq: string[] = [
   'llama-3.3-70b-versatile',
@@ -53,6 +67,8 @@ export const availableModelsForGroq: string[] = [
 
 // Together AI available models
 export const availableModelsForTogetherAI: string[] = [
+  'zai-org/GLM-5.3',
+  'moonshotai/Kimi-K3',
   'zai-org/GLM-5.1',
   'MiniMaxAI/MiniMax-M2.7',
   'google/gemma-4-31B-it',
@@ -61,8 +77,11 @@ export const availableModelsForTogetherAI: string[] = [
 
 // Anthropic API available models
 export const availableModelsForAnthropic: string[] = [
+  'claude-opus-5-5',
+  'claude-sonnet-5-5',
+  'claude-haiku-5-5',
+  'claude-fable-5-2',
   'claude-opus-4-7',
-  'claude-opus-4-6',
   'claude-sonnet-4-6',
   'claude-haiku-4-5',
 ]

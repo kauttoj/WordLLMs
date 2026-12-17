@@ -27,19 +27,22 @@ from pathlib import Path
 from typing import Any
 
 import litellm
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    _declared_effort_flags,
+    declared_reasoning_efforts,
+    resolve_supported_reasoning_efforts,
+)
 
-EFFORT_LADDER: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
+EFFORT_LADDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 # Shown when nothing is known about a model's reasoning capability: the
 # smallest set that virtually every reasoning-capable model accepts.
 CONSERVATIVE: tuple[str, ...] = ("none", "low", "medium", "high")
 
-# litellm tracks no reasoning-capability data for together_ai at all (verified:
-# even together_ai/Qwen/Qwen3-235B-A22B-Thinking-2507, a "Thinking" model, has
-# no supports_reasoning flag, and together_ai/zai-org/GLM-5.1 is missing from
-# litellm.model_cost entirely). A miss/absent-flag there is therefore not
-# evidence the model lacks reasoning tiers -- it's a confirmed litellm gap
-# (BerriAI/litellm#27439). So togetherai always gets the conservative ladder
-# with the param forced through, never a real litellm-sourced verdict.
+# Many together_ai entries in litellm.model_cost still lack supports_reasoning
+# metadata (e.g. together_ai/zai-org/GLM-5.1), though newer entries like
+# together_ai/moonshotai/Kimi-K3 and together_ai/zai-org/GLM-5.3 now carry it.
+# We check litellm first and only fall back to CONSERVATIVE + force_param when
+# litellm has no reasoning metadata for a together_ai model.
 _TOGETHER_PROVIDERS = frozenset({"together_ai", "togetherai"})
 
 # WordLLMs provider -> litellm custom_llm_provider prefix, for the read-only
@@ -53,15 +56,6 @@ _PROVIDER_LITELLM_PREFIX = {
     "groq": "groq",
     "anthropic": "anthropic",
     "togetherai": "together_ai",
-}
-
-_GEMINI_THINKING_BUDGET = {
-    "none": 0,
-    "low": 2048,
-    "medium": 8192,
-    "high": 24576,
-    "xhigh": 24576,
-    "max": 24576,
 }
 
 
@@ -167,11 +161,14 @@ def log_override_status() -> None:
     _load_overrides()
 
 
-def _capability_lookup(litellm_model_id: str | None, bare_model: str | None) -> dict[str, Any] | None:
+def _capability_lookup_with_key(
+    litellm_model_id: str | None, bare_model: str | None
+) -> tuple[dict[str, Any], str] | tuple[None, None]:
     """Try litellm_model_id then bare_model; exact model_cost hit first, then get_model_info.
 
-    The single internal capability probe shared by every resolution path, so
-    ``supported_ladder`` and ``resolve_effort`` can never look at different data.
+    Returns ``(entry, matched_key)`` so callers can pass ``"key"`` to litellm's
+    ``resolve_supported_reasoning_efforts`` (needed for bare-twin inheritance on
+    prefixed keys like ``azure/gpt-5-mini``).
 
     model_cost is checked first purely to keep the logs clean: it is a plain
     dict lookup, whereas ``get_model_info`` prints a red "Provider List" banner
@@ -180,7 +177,7 @@ def _capability_lookup(litellm_model_id: str | None, bare_model: str | None) -> 
     """
     for key in (litellm_model_id, bare_model):
         if key and litellm.model_cost.get(key):
-            return litellm.model_cost[key]
+            return litellm.model_cost[key], key
     for key in (litellm_model_id, bare_model):
         if not key:
             continue
@@ -189,8 +186,14 @@ def _capability_lookup(litellm_model_id: str | None, bare_model: str | None) -> 
         except Exception:
             info = None
         if info:
-            return info
-    return None
+            return info, key
+    return None, None
+
+
+def _capability_lookup(litellm_model_id: str | None, bare_model: str | None) -> dict[str, Any] | None:
+    """Single internal capability probe shared by effort/sampling/token lookups."""
+    entry, _ = _capability_lookup_with_key(litellm_model_id, bare_model)
+    return entry
 
 
 def _order(tiers: Any) -> list[str]:
@@ -198,39 +201,120 @@ def _order(tiers: Any) -> list[str]:
     return [t for t in EFFORT_LADDER if t in tiers]
 
 
-def _ladder_from_entry(entry: dict[str, Any] | None) -> list[str]:
-    """Derive a supported-tiers ladder from a litellm model_cost/get_model_info entry."""
-    if not entry or not entry.get("supports_reasoning"):
+def _ladder_from_entry(
+    entry: dict[str, Any] | None,
+    model_name: str | None = None,
+    matched_key: str | None = None,
+) -> list[str]:
+    """Derive a supported-tiers ladder from a litellm model_cost/get_model_info entry.
+
+    Delegates capability discovery to litellm's own
+    ``resolve_supported_reasoning_efforts`` (which honors ``reasoning_effort_levels``,
+    ``supports_*_reasoning_effort`` flags, bare-twin inheritance, and Azure GPT-5's
+    ``none`` opt-in rule), then applies minimal verified runtime guards:
+    - Exclude ``"minimal"`` unless explicitly declared (avoids opt-out ``minimal``
+      on Anthropic models where litellm maps it to ``low``).
+    - Exclude ``"none"`` when thinking cannot be disabled (``thinking_always_on``
+      on Claude 5.x, or Gemini 4 always-on models).
+    - Exclude ``"max"`` on OpenAI/Azure Chat Completions (litellm notes ``max`` on
+      GPT-6 is Responses API-only and Chat Completions returns HTTP 400).
+    """
+    if not entry:
         return []
-    tiers = {"low", "medium", "high"}
-    # Anthropic/Gemini entries omit supports_none_reasoning_effort but do accept
-    # "none" (disables reasoning); only models that explicitly say False (e.g.
-    # OpenAI's gpt-5) must exclude it.
-    if entry.get("supports_none_reasoning_effort") is not False:
-        tiers.add("none")
-    if entry.get("supports_xhigh_reasoning_effort"):
-        tiers.add("xhigh")
-    # litellm's _validate_effort_for_model also accepts "max" on adaptive-thinking
-    # models (e.g. claude-sonnet-5) even without an explicit max flag.
-    if entry.get("supports_max_reasoning_effort") or entry.get("supports_adaptive_thinking"):
-        tiers.add("max")
+    info = {**entry, "key": matched_key} if matched_key and "key" not in entry else entry
+    resolved = resolve_supported_reasoning_efforts(info, deployment_is_mapped=True)
+    if resolved == ():
+        return []
+
+    explicit_levels = declared_reasoning_efforts(info)
+    if resolved is None:
+        # Mapped reasoning model with supports_reasoning=True but no per-level flags
+        # (e.g. claude-haiku-4-5, together_ai/zai-org/GLM-5.3).
+        tiers = {"none", "low", "medium", "high"}
+        if entry.get("supports_adaptive_thinking") and entry.get("supports_max_reasoning_effort") is not False:
+            tiers.add("max")
+    else:
+        tiers = set(resolved)
+        # Keep "minimal" only when explicitly listed in reasoning_effort_levels
+        # or explicitly opted in via supports_minimal_reasoning_effort=True.
+        if (
+            "minimal" in tiers
+            and explicit_levels is None
+            and _declared_effort_flags(info).get("minimal") is not True
+        ):
+            tiers.discard("minimal")
+
+    litellm_provider = entry.get("litellm_provider")
+
+    # Exclude "none" when the model cannot disable thinking:
+    # - Anthropic 5.x always-on models mark `thinking_always_on: True`
+    # - Gemini 4 models are thinking-always-on ("none" silently maps to thinkingLevel="low")
+    is_gemini_always_on = (
+        litellm_provider in ("gemini", "vertex_ai")
+        and bool(model_name)
+        and "gemini-4" in model_name.lower()
+    )
+    if entry.get("thinking_always_on") is True or is_gemini_always_on:
+        tiers.discard("none")
+
+    # OpenAI / Azure Chat Completions refuse "max" on GPT-6 (Responses API only);
+    # ChatLiteLLM currently uses Chat Completions (use_responses_api=False).
+    if litellm_provider in ("openai", "azure") and explicit_levels is None:
+        tiers.discard("max")
+
     return _order(tiers)
 
 
+def supports_sampling_params(litellm_model_id: str | None, bare_model: str | None) -> bool:
+    """Return False when the model explicitly rejects sampling params (e.g. temperature).
+
+    Anthropic Claude 4.7+/5.5/Fable entries declare `supports_sampling_params: False`.
+    litellm's AnthropicConfig still forwards `temperature=1.0`, which Anthropic's newer API
+    versions reject with HTTP 400 -- callers should omit `temperature` entirely.
+    """
+    entry = _capability_lookup(litellm_model_id, bare_model)
+    if entry and entry.get("supports_sampling_params") is False:
+        return False
+    return True
+
+
+def model_max_output_tokens(
+    litellm_model_id: str | None,
+    bare_model: str | None,
+    *,
+    default: int = 64000,
+    cap: int = 128000,
+) -> int:
+    """Best-effort max_output_tokens from litellm's capability map, clamped to `cap`."""
+    entry = _capability_lookup(litellm_model_id, bare_model)
+    if entry:
+        raw = entry.get("max_output_tokens") or entry.get("max_tokens")
+        if isinstance(raw, int) and raw > 0:
+            return min(raw, cap)
+    return default
+
+
 _BASE_MODEL_CANDIDATES: list[str] | None = None
+_BASE_MODEL_COST_SIG: tuple[int, int] | None = None
 _MIN_BASE_MODEL_LEN = 4
 
 
 def _base_model_candidates() -> list[str]:
-    """Memoized, longest-first list of bare (unprefixed) litellm model_cost keys."""
-    global _BASE_MODEL_CANDIDATES
-    if _BASE_MODEL_CANDIDATES is None:
+    """Memoized, longest-first list of bare (unprefixed) litellm model_cost keys.
+
+    Invalidated automatically when litellm's background model_cost refresh
+    replaces or expands ``litellm.model_cost`` after startup.
+    """
+    global _BASE_MODEL_CANDIDATES, _BASE_MODEL_COST_SIG
+    sig = (id(litellm.model_cost), len(litellm.model_cost))
+    if _BASE_MODEL_CANDIDATES is None or sig != _BASE_MODEL_COST_SIG:
         candidates = [
             k for k in litellm.model_cost.keys()
             if isinstance(k, str) and "/" not in k and len(k) >= _MIN_BASE_MODEL_LEN
         ]
         candidates.sort(key=len, reverse=True)
         _BASE_MODEL_CANDIDATES = candidates
+        _BASE_MODEL_COST_SIG = sig
     return _BASE_MODEL_CANDIDATES
 
 
@@ -255,9 +339,10 @@ def _fallback_via_inference(
     """Base-model name inference, or the conservative ladder if nothing matches."""
     inferred = _infer_base_model(name)
     if inferred:
-        cap = _capability_lookup(inferred, inferred)
-        ladder = _ladder_from_entry(cap) if cap else []
-        return ladder, "inferred", inferred, warnings, True, None
+        cap, matched_key = _capability_lookup_with_key(inferred, inferred)
+        ladder = _ladder_from_entry(cap, model_name=inferred, matched_key=matched_key) if cap else []
+        default = cap.get("default_reasoning_effort") if cap else None
+        return ladder, "inferred", inferred, warnings, True, default
     print(f"[effort] no capability data found for model='{name}'; using conservative fallback")
     return list(CONSERVATIVE), "fallback", None, warnings, True, None
 
@@ -267,10 +352,10 @@ def _resolve_capability(
 ) -> tuple[list[str], str, str | None, list[str], bool, str | None]:
     """Core precedence chain shared by ``supported_ladder`` and ``resolve_effort``.
 
-    Returns (ladder, source, base_model, warnings, force_param, override_default_effort).
+    Returns (ladder, source, base_model, warnings, force_param, preferred_default_effort).
     Precedence: model_efforts.json override (explicit ladder, then base_model
-    alias) -> togetherai carve-out -> litellm map hit -> name-based inference
-    -> conservative fallback.
+    alias) -> litellm map hit (with togetherai fallback when litellm omits
+    reasoning metadata) -> name-based inference -> conservative fallback.
     """
     overrides, warnings = _load_overrides()
     key = f"{provider}:{bare_model}"
@@ -293,9 +378,17 @@ def _resolve_capability(
     elif isinstance(entry, dict) and "base_model" in entry:
         alias = entry.get("base_model")
         if isinstance(alias, str) and alias:
-            cap = _capability_lookup(alias, alias)
+            cap, matched_key = _capability_lookup_with_key(alias, alias)
             if cap is not None:
-                return _ladder_from_entry(cap), "override", alias, warnings, _override_force(), entry.get("default_effort")
+                default = entry.get("default_effort") or cap.get("default_reasoning_effort")
+                return (
+                    _ladder_from_entry(cap, model_name=alias, matched_key=matched_key),
+                    "override",
+                    alias,
+                    warnings,
+                    _override_force(),
+                    default,
+                )
             _reject(
                 warnings,
                 f"model_efforts.json base_model alias '{alias}' for '{key}' is unknown to "
@@ -307,12 +400,19 @@ def _resolve_capability(
     elif entry is not None:
         _reject(warnings, f"model_efforts.json entry '{key}' has neither supported_efforts nor base_model; ignored")
 
+    cap, matched_key = _capability_lookup_with_key(litellm_model_id, bare_model)
+    if cap is not None:
+        ladder = _ladder_from_entry(cap, model_name=bare_model or litellm_model_id, matched_key=matched_key)
+        # Together AI rows in litellm.model_cost frequently omit supports_reasoning
+        # even for thinking models (e.g. GLM-5.1). Honor litellm whenever it DOES
+        # provide a non-empty ladder (e.g. Kimi-K3, GLM-5.3), otherwise fall back
+        # conservatively and force the param through.
+        if provider in _TOGETHER_PROVIDERS and not ladder:
+            return list(CONSERVATIVE), "fallback", None, warnings, True, None
+        return ladder, "litellm", None, warnings, False, cap.get("default_reasoning_effort")
+
     if provider in _TOGETHER_PROVIDERS:
         return list(CONSERVATIVE), "fallback", None, warnings, True, None
-
-    cap = _capability_lookup(litellm_model_id, bare_model)
-    if cap is not None:
-        return _ladder_from_entry(cap), "litellm", None, warnings, False, None
 
     return _fallback_via_inference(bare_model or litellm_model_id or "", warnings)
 
@@ -416,19 +516,10 @@ def resolve_effort(
         _log_resolution(provider, bare_model, base_model, source, requested, None, "unsupported")
         return result
 
-    if working == "max":
-        if "max" in ladder:
-            effective = "max"
-        elif "xhigh" in ladder:
-            effective = "xhigh"
-        else:
-            effective = "high"
-    elif working == "xhigh":
-        effective = "xhigh" if "xhigh" in ladder else "high"
-    elif working in ladder:
+    if working in ladder:
         effective = working
     else:
-        # Nearest lower tier present, else the lowest tier present.
+        # Nearest lower tier present in ladder, else the lowest tier present.
         idx = EFFORT_LADDER.index(working)
         lower_tiers = [t for t in EFFORT_LADDER[:idx] if t in ladder]
         effective = lower_tiers[-1] if lower_tiers else ladder[0]
@@ -452,19 +543,3 @@ def display_effort(r: ResolvedEffort) -> str | None:
     if r.status in ("applied", "clamped") and r.source in ("override", "litellm"):
         return r.effective
     return None
-
-
-def gemini_thinking_budget(effective: str | None) -> int | None:
-    """Map a resolved effort tier to a Gemini 2.5 thinking_budget token count.
-
-    Replaces the old ``budget_map[reasoning_effort]`` KeyError landmine
-    (budget_map only held low/medium/high): never raises, defaults to the
-    "high" budget for any unrecognized non-None value.
-    """
-    if effective is None:
-        return None
-    budget = _GEMINI_THINKING_BUDGET.get(effective)
-    if budget is None:
-        print(f"[effort] unexpected gemini effort '{effective}'; defaulting to 'high' budget")
-        return _GEMINI_THINKING_BUDGET["high"]
-    return budget

@@ -357,19 +357,19 @@ You can read the document but CANNOT edit it. The Overseer makes final decisions
 After completing your work, give your final response using EXACTLY this XML tag format below. Contain all your responses inside <public> and <private> tags, **no text outside these tags**.
 
 ---
-<private>
-Your analytical scratchpad. Use this space to explicitly log your independent doubts, hypotheses, or alternative approaches BEFORE you finalize your public response. Not shared with others.
-</private>
 <public>
-Your public response visible to others, include Critique & Delta, Proposed Adjustments and Reasoning.
+Your public response visible to others, including your assessment or critique, proposed changes, and reasoning.
 </public>
+<private>
+Brief personal notes to carry over to the next discussion round (key points, open questions, or items to double-check). Not shared with other experts.
+</private>
 
 """
         else:
             prompt += """# Response format
 After using tools to gather information and completing your analysis, produce your final response.
 
-Your final response must include your public content (visible to others) and your private notes. Treat the private notes as an analytical scratchpad to explicitly log your independent doubts, hypotheses, or alternative approaches to recall in the next round.
+Your final response must include your public content (visible to others) and brief personal notes to carry over to the next discussion round (key points, open questions, or items to double-check).
 """
 
     return prompt

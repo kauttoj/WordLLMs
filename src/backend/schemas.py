@@ -39,7 +39,7 @@ class OpenAICredentials(BaseModel):
 class AzureCredentials(BaseModel):
     api_key: str
     endpoint: str = ""
-    api_version: str = "2024-02-15-preview"
+    api_version: str = "2025-04-01-preview"
     deployment_name: str = ""
 
 
@@ -231,6 +231,8 @@ class SerializedMessage(BaseModel):
     metadata: dict[str, Any] | None = None
     toolName: str | None = None
     attachments: list[dict[str, Any]] | None = None  # [{"id": ..., "filename": ...}]; "available" added on read
+    cost: dict[str, Any] | None = None  # Response API cost footer, persisted across reloads
+    turn: int | None = None  # Backend ConversationStore turn (user messages), authoritative for edit/fork/retry
 
 
 class ThreadSaveRequest(BaseModel):

@@ -13,6 +13,7 @@ import contextvars
 import logging
 from typing import Any, Sequence
 
+import litellm
 from langchain_core.messages import BaseMessage
 from langgraph.types import RetryPolicy
 from langgraph._internal._retry import default_retry_on
@@ -25,15 +26,28 @@ from tenacity import (
 
 logger = logging.getLogger(__name__)
 
+# Non-retryable client/config errors from litellm (4xx except 408/429).
+_NON_RETRYABLE_LITELLM_ERRORS = (
+    litellm.AuthenticationError,
+    litellm.BadRequestError,
+    litellm.PermissionDeniedError,
+    litellm.NotFoundError,
+    litellm.UnprocessableEntityError,
+    litellm.UnsupportedParamsError,
+)
+
 
 # --- Retry-on predicate ---
 
 def retry_on_timeout(exc: Exception) -> bool:
-    """Like default_retry_on but also retries on TimeoutError.
+    """Like default_retry_on but also retries on TimeoutError and fails fast on 4xx.
 
-    Needed because TimeoutError inherits from OSError, and LangGraph's
-    default_retry_on explicitly blocks OSError.
+    Needed because TimeoutError inherits from OSError (which LangGraph's
+    default_retry_on blocks), while litellm's 4xx exceptions don't inherit
+    from httpx.HTTPStatusError (so default_retry_on would otherwise retry them).
     """
+    if isinstance(exc, _NON_RETRYABLE_LITELLM_ERRORS):
+        return False
     if isinstance(exc, TimeoutError):
         return True
     return default_retry_on(exc)

@@ -3,7 +3,7 @@
 import json
 from typing import Sequence
 from litellm import token_counter
-from langchain_core.messages import BaseMessage, SystemMessage, AIMessage, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, AIMessage, ToolMessage
 
 
 def count_tokens(model_name: str, messages: Sequence[BaseMessage]) -> int:
@@ -88,6 +88,13 @@ def trim_to_fit(
     # Remove oldest segments until it fits
     removed_count = 0
     while segments and count_tokens(model_name, head + _flatten(segments) + tail) > budget:
+        segments.pop(0)
+        removed_count += 1
+
+    # Ensure conversation after optional SystemMessage starts with a HumanMessage.
+    # Anthropic (400) and strict Jinja templates (Qwen4/GLM-5.3) reject stacks
+    # starting with an assistant or orphaned tool message after trimming.
+    while segments and not isinstance(segments[0][0], HumanMessage):
         segments.pop(0)
         removed_count += 1
 

@@ -896,7 +896,7 @@ const loadMultiAgentConfig = (): MultiAgentConfig | null => {
       const parsed = JSON.parse(stored) as MultiAgentConfig
       // Migrate: ensure operatingMode exists
       if (!parsed.operatingMode) {
-        parsed.operatingMode = 'legacy'
+        parsed.operatingMode = 'combined'
       }
       // Migrate: ensure exactly 4 expert slots
       while (parsed.experts.length < 4) {
@@ -1619,7 +1619,7 @@ async function processChat(
 
     await getMultiAgentResponse({
       mode: multiAgentMode.value,
-      operatingMode: multiAgentConfig.value?.operatingMode ?? 'legacy',
+      operatingMode: multiAgentConfig.value?.operatingMode ?? 'combined',
       maxRounds: multiAgentConfig.value?.maxRounds ?? 3,
       useExpertMemory: true,
       expertFullHistory: multiAgentConfig.value?.expertFullHistory ?? false,

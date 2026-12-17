@@ -889,7 +889,13 @@ import {
   type McpServerInfo,
   type McpToolInfo,
 } from '@/api/backend'
-import { CONSERVATIVE_EFFORTS, fetchEffortCapability, type ModelCapability } from '@/api/modelCapabilities'
+import {
+  CONSERVATIVE_EFFORTS,
+  EFFORT_PLATFORMS,
+  EFFORT_TIER_ORDER,
+  fetchEffortCapability,
+  type ModelCapability,
+} from '@/api/modelCapabilities'
 import {
   activeStreams,
   browseProfileDir,
@@ -959,8 +965,10 @@ const editingPreset = ref<SystemPromptPreset>({ id: '', name: '', systemPrompt: 
 // MultiAgent configuration state
 const multiAgentConfig = ref<MultiAgentConfig>({
   mode: 'parallel',
-  operatingMode: 'legacy',
+  operatingMode: 'combined',
   maxRounds: 3,
+  expertFullHistory: false,
+  useExpertParallelization: true,
   experts: [
     {
       id: 'expert_1',
@@ -977,7 +985,7 @@ const multiAgentConfig = ref<MultiAgentConfig>({
     {
       id: 'expert_3',
       name: 'Expert_3',
-      provider: 'openai',
+      provider: 'gemini',
       model: '',
     },
     {
@@ -1086,11 +1094,9 @@ const getApiEnumSettings = (platform: string) => {
 
 // --- Reasoning effort capability (GET /api/model-capabilities) ---
 //
-// Only these platforms carry a `<platform>ReasoningEffort` setting (Ollama /
-// LMStudio deliberately have none — see plan's non-goals). Keyed by platform
-// (not by model), so switching models on the same platform re-fetches.
-const EFFORT_PLATFORMS = ['openai', 'anthropic', 'azure', 'gemini', 'togetherai']
-const EFFORT_TIER_ORDER = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
+// EFFORT_PLATFORMS and EFFORT_TIER_ORDER are imported from @/api/modelCapabilities
+// so SettingsPage and MultiAgentSettings stay aligned with providers/effort.py.
+// Keyed by platform (not by model), so switching models on the same platform re-fetches.
 
 // null after a fetch failure — a missing entry (undefined) just means "not
 // fetched yet", so the dropdown quietly shows the conservative list rather
@@ -1606,9 +1612,15 @@ const loadMultiAgentConfig = () => {
   if (stored) {
     try {
       const parsed = JSON.parse(stored)
-      // Migrate: ensure operatingMode exists
+      // Migrate: ensure operatingMode and boolean flags exist
       if (!parsed.operatingMode) {
-        parsed.operatingMode = 'legacy'
+        parsed.operatingMode = 'combined'
+      }
+      if (parsed.useExpertParallelization === undefined) {
+        parsed.useExpertParallelization = true
+      }
+      if (parsed.expertFullHistory === undefined) {
+        parsed.expertFullHistory = false
       }
       // Migrate: ensure exactly 4 expert slots
       while (parsed.experts.length < 4) {

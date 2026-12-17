@@ -230,7 +230,7 @@ _session_usage: dict[str, dict[str, int]] = {}
 
 
 def _record_usage(config, response) -> None:
-    """Accumulate one agent LLM call's tokens into the per-session total.
+    """Accumulate one agent LLM call's tokens (including prompt cache) into the session total.
 
     Read straight off the response object rather than from graph events:
     invoke_with_timeout runs .invoke() in a worker thread, and relying on
@@ -240,12 +240,18 @@ def _record_usage(config, response) -> None:
     session_id = config["configurable"].get("thread_id")
     if not session_id:
         return
-    in_tok, out_tok = pricing.usage_from_message(response)
+    usage = pricing.usage_details_from_message(response)
+    in_tok = usage["input_tokens"]
+    out_tok = usage["output_tokens"]
     if not in_tok and not out_tok:
         return
     acc = _session_usage.setdefault(session_id, {})
     acc["input_tokens"] = acc.get("input_tokens", 0) + (in_tok or 0)
     acc["output_tokens"] = acc.get("output_tokens", 0) + (out_tok or 0)
+    if usage["cache_read_input_tokens"]:
+        acc["cache_read_input_tokens"] = acc.get("cache_read_input_tokens", 0) + usage["cache_read_input_tokens"]
+    if usage["cache_creation_input_tokens"]:
+        acc["cache_creation_input_tokens"] = acc.get("cache_creation_input_tokens", 0) + usage["cache_creation_input_tokens"]
 
 
 def _mark_ai_msg_emitted(session_id: str, snapshot) -> None:
@@ -519,9 +525,13 @@ async def stream_chat(
                 AIMessage(content=content),
             )
         yield {"event": "text", "data": {"content": content}}
-        in_tok, out_tok = pricing.usage_from_message(response)
+        usage = pricing.usage_details_from_message(response)
         cost = pricing.compute_cost(
-            model, input_tokens=in_tok, output_tokens=out_tok,
+            model,
+            input_tokens=usage["input_tokens"],
+            output_tokens=usage["output_tokens"],
+            cache_read_input_tokens=usage["cache_read_input_tokens"] or 0,
+            cache_creation_input_tokens=usage["cache_creation_input_tokens"] or 0,
             lc_messages=lc_messages, output_text=content,
         ) or pricing.unknown_cost(model)
         yield {"event": "done", "data": {"finish_reason": get_stop_reason(response), "cost": cost}}
@@ -588,8 +598,17 @@ async def stream_chat(
 
     in_tok = final_usage.get("input_tokens") if final_usage else None
     out_tok = final_usage.get("output_tokens") if final_usage else None
+    cache_read, cache_creation = (
+        pricing._extract_cache_tokens_from_usage_metadata(final_usage)
+        if isinstance(final_usage, dict)
+        else (0, 0)
+    )
     cost = pricing.compute_cost(
-        model, input_tokens=in_tok, output_tokens=out_tok,
+        model,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cache_read_input_tokens=cache_read,
+        cache_creation_input_tokens=cache_creation,
         lc_messages=lc_messages, output_text=accumulated_content,
     ) or pricing.unknown_cost(model)
     yield {"event": "done", "data": {"finish_reason": final_stop_reason or "unknown", "cost": cost}}
@@ -822,6 +841,8 @@ async def stream_agent(
                 model,
                 input_tokens=usage.get("input_tokens"),
                 output_tokens=usage.get("output_tokens"),
+                cache_read_input_tokens=usage.get("cache_read_input_tokens", 0),
+                cache_creation_input_tokens=usage.get("cache_creation_input_tokens", 0),
                 lc_messages=final_msgs,
                 output_text=_last_ai_text(final_msgs),
             ) or pricing.unknown_cost(model)
@@ -950,6 +971,8 @@ async def resume_agent(
                 model,
                 input_tokens=usage.get("input_tokens"),
                 output_tokens=usage.get("output_tokens"),
+                cache_read_input_tokens=usage.get("cache_read_input_tokens", 0),
+                cache_creation_input_tokens=usage.get("cache_creation_input_tokens", 0),
                 lc_messages=final_msgs,
                 output_text=_last_ai_text(final_msgs),
             ) or pricing.unknown_cost(model)

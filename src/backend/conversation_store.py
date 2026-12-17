@@ -131,6 +131,18 @@ class ThreadMapping:
 # Message serialization helpers
 # ---------------------------------------------------------------------------
 
+# Provider-specific reasoning/signature keys in AIMessage.additional_kwargs that
+# must survive cross-turn SQLite persistence so multi-turn tool replays don't
+# break Gemini 3/4 (thought_signature), Claude 5.x (thinking_blocks), or OpenAI
+# Responses API (reasoning_items).
+_PRESERVED_AI_KWARGS = (
+    "provider_specific_fields",
+    "thinking_blocks",
+    "reasoning_items",
+    "reasoning_content",
+)
+
+
 def _serialize_message(msg: BaseMessage) -> dict[str, Any]:
     """Serialize a LangChain message to a JSON-safe dict."""
     msg_type = msg.__class__.__name__  # HumanMessage, AIMessage, ToolMessage, etc.
@@ -139,8 +151,28 @@ def _serialize_message(msg: BaseMessage) -> dict[str, Any]:
         "type": msg_type,
         "content": content,
     }
-    if isinstance(msg, AIMessage) and msg.tool_calls:
-        data["tool_calls"] = msg.tool_calls
+    if isinstance(msg, AIMessage):
+        if msg.tool_calls:
+            data["tool_calls"] = msg.tool_calls
+        extra: dict[str, Any] = {}
+        ak = msg.additional_kwargs or {}
+        for k in _PRESERVED_AI_KWARGS:
+            if k in ak and ak[k] is not None:
+                extra[k] = ak[k]
+        # Preserve raw tool_calls when they carry provider_specific_fields
+        # (e.g. Gemini 4 function-call thought_signature).
+        raw_tcs = ak.get("tool_calls")
+        if isinstance(raw_tcs, list) and any(
+            isinstance(tc, dict)
+            and (
+                tc.get("provider_specific_fields")
+                or (isinstance(tc.get("function"), dict) and tc["function"].get("provider_specific_fields"))
+            )
+            for tc in raw_tcs
+        ):
+            extra["tool_calls"] = raw_tcs
+        if extra:
+            data["additional_kwargs"] = extra
     if isinstance(msg, ToolMessage):
         data["tool_call_id"] = msg.tool_call_id
     return data
@@ -156,6 +188,8 @@ def _deserialize_message(data: dict[str, Any]) -> BaseMessage:
         kwargs: dict[str, Any] = {"content": content}
         if data.get("tool_calls"):
             kwargs["tool_calls"] = data["tool_calls"]
+        if data.get("additional_kwargs"):
+            kwargs["additional_kwargs"] = data["additional_kwargs"]
         return AIMessage(**kwargs)
     elif msg_type == "ToolMessage":
         return ToolMessage(content=content, tool_call_id=data.get("tool_call_id", ""))

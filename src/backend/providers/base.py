@@ -4,13 +4,25 @@ from urllib.parse import urlparse, urlunparse
 
 import litellm
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_litellm import ChatLiteLLM
+from pydantic import PrivateAttr
 
 try:
-    from .effort import resolve_effort, gemini_thinking_budget, display_effort
+    from .effort import (
+        resolve_effort,
+        display_effort,
+        supports_sampling_params,
+        model_max_output_tokens,
+    )
 except ImportError:  # direct execution (python main.py)
-    from effort import resolve_effort, gemini_thinking_budget, display_effort
+    from effort import (
+        resolve_effort,
+        display_effort,
+        supports_sampling_params,
+        model_max_output_tokens,
+    )
 
 # CLAUDE.md says "crash hard and often when assumptions are not met".
 # drop_params is the ONE explicit exception: litellm silently drops params
@@ -28,13 +40,55 @@ _USE_LITELLM = os.environ.get("WORDLLMS_USE_LEGACY") != "1"
 
 
 class _TaggedChatLiteLLM(ChatLiteLLM):
-    """ChatLiteLLM subclass that allows attaching WordLLMs provider metadata.
+    """ChatLiteLLM subclass that attaches WordLLMs metadata and preserves provider fields.
 
-    `extra="allow"` permits assigning `_wordllms_provider` and `_wordllms_raw_model`
-    on the instance, which downstream code reads via `get_provider()` and
-    `get_model_name()` instead of `isinstance` checks against per-provider classes.
+    - `extra="forbid"` ensures unknown top-level kwargs (e.g. passing
+      `reasoning_effort`, `timeout`, or `api_version` directly instead of via
+      `model_kwargs` / `request_timeout`) fail loudly at construction time
+      instead of being silently swallowed by Pydantic.
+    - WordLLMs metadata tags live on Pydantic `PrivateAttr` fields.
+    - `_create_message_dicts()` re-attaches `provider_specific_fields` (e.g. Gemini 3/4
+      `thought_signature` on assistant messages and tool calls) which langchain-litellm
+      strips when converting `AIMessage.tool_calls` back to OpenAI-format dicts.
     """
-    model_config = {"extra": "allow", "arbitrary_types_allowed": True}
+    model_config = {**ChatLiteLLM.model_config, "extra": "forbid"}
+    _wordllms_provider: str | None = PrivateAttr(default=None)
+    _wordllms_raw_model: str | None = PrivateAttr(default=None)
+    _wordllms_effort: str | None = PrivateAttr(default=None)
+
+    def _create_message_dicts(
+        self, messages: list[BaseMessage], stop: list[str] | None
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        message_dicts, params = super()._create_message_dicts(messages, stop)
+        for msg, msg_dict in zip(messages, message_dicts):
+            if not isinstance(msg, AIMessage):
+                continue
+            psf = msg.additional_kwargs.get("provider_specific_fields")
+            if psf and "provider_specific_fields" not in msg_dict:
+                msg_dict["provider_specific_fields"] = psf
+            raw_tcs = msg.additional_kwargs.get("tool_calls")
+            if raw_tcs and msg_dict.get("tool_calls"):
+                by_id = {
+                    tc.get("id"): tc
+                    for tc in raw_tcs
+                    if isinstance(tc, dict) and tc.get("id")
+                }
+                for out_tc in msg_dict["tool_calls"]:
+                    raw = by_id.get(out_tc.get("id"))
+                    if not raw:
+                        continue
+                    if raw.get("provider_specific_fields") and "provider_specific_fields" not in out_tc:
+                        out_tc["provider_specific_fields"] = raw["provider_specific_fields"]
+                    raw_fn = raw.get("function")
+                    out_fn = out_tc.get("function")
+                    if (
+                        isinstance(raw_fn, dict)
+                        and isinstance(out_fn, dict)
+                        and raw_fn.get("provider_specific_fields")
+                        and "provider_specific_fields" not in out_fn
+                    ):
+                        out_fn["provider_specific_fields"] = raw_fn["provider_specific_fields"]
+        return message_dicts, params
 
 
 def fix_localhost_for_docker(url: str) -> str:
@@ -164,16 +218,32 @@ def bind_tools_compat(
 
 
 def with_structured_output_compat(model: BaseChatModel, schema: Any, include_raw: bool = False):
-    """Structured output binding that avoids non-OpenAI `strict` payloads.
+    """Structured output binding that picks the safest mechanism per provider.
 
-    ChatLiteLLM.with_structured_output(method="json_schema") inserts
-    response_format.json_schema.strict by default. Some providers reject that
-    nested field, so non-OpenAI LiteLLM models use function-calling structured
-    output instead. When `include_raw=True`, the returned runnable yields a
-    dict of `{"raw", "parsed", "parsing_error"}` so the caller can recover
-    token usage from the raw AIMessage for cost accounting.
+    - OpenAI: default `json_schema` (strict structured outputs).
+    - Anthropic / Azure-Claude with native structured output: `method="json_schema"`.
+      Claude 5.5 Opus/Sonnet/Fable have `thinking_always_on=True` and
+      `supports_forced_tool_use=False`, so `method="function_calling"` emits a
+      UserWarning and silently downgrades forced `tool_choice` to `auto`.
+      LiteLLM's AnthropicConfig strips `strict` and enforces `additionalProperties: false`
+      automatically when `method="json_schema"` is used.
+    - Other non-OpenAI LiteLLM providers (Gemini, TogetherAI, Ollama, Groq, LM Studio,
+      Azure non-Claude): `method="function_calling"` to avoid provider rejection of
+      nested `response_format.json_schema.strict`.
+
+    When `include_raw=True`, the returned runnable yields a dict of
+    `{"raw", "parsed", "parsing_error"}` so the caller can recover token usage
+    from the raw AIMessage for cost accounting.
     """
-    if _is_litellm_model(model) and get_provider(model) != "openai":
+    if _is_litellm_model(model):
+        provider = get_provider(model)
+        if provider == "openai":
+            return model.with_structured_output(schema, include_raw=include_raw)
+        raw_model = get_model_name(model)
+        if provider == "anthropic" or (provider == "azure" and raw_model.lower().startswith("claude")):
+            from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+            if AnthropicConfig().uses_native_structured_output(raw_model):
+                return model.with_structured_output(schema, method="json_schema", include_raw=include_raw)
         return model.with_structured_output(schema, method="function_calling", include_raw=include_raw)
     return model.with_structured_output(schema, include_raw=include_raw)
 
@@ -219,29 +289,32 @@ def _create_model_litellm(
 ) -> _TaggedChatLiteLLM:
     """Build a single ChatLiteLLM covering all 8 providers.
 
-    Provider-specific quirks (Azure 3-way dispatch, gemini-2.5 thinking_budget,
-    Anthropic max_tokens, LMStudio dummy api_key + URL normalization, Docker
-    localhost rewriting) are handled here. `litellm.drop_params=True` strips
-    any params the target provider doesn't support.
-    """
-    kwargs: dict[str, Any] = {"temperature": temperature, "max_retries": max_retries}
-    if timeout is not None:
-        kwargs["timeout"] = timeout
+    Provider-specific quirks (Azure 3-way dispatch, Anthropic max_tokens,
+    LMStudio dummy api_key + URL normalization, Docker localhost rewriting) are
+    handled here. `litellm.drop_params=True` strips any params the target
+    provider doesn't support.
 
-    # effort_kind selects how the resolved effort (computed once, below, after
-    # litellm_model is known) gets injected: "reasoning_effort" is the normal
-    # OpenAI-shaped param; "gemini_budget" is Gemini 2.5's separate
-    # thinking_budget field; None means this provider never takes an effort
-    # param (groq/ollama/lmstudio -- not in litellm's reasoning-capability map,
-    # so forcing it through would just be noise).
-    effort_kind: str | None = None
+    IMPORTANT: `ChatLiteLLM` only forwards its explicit Pydantic fields
+    (`model`, `request_timeout`, `max_tokens`, `temperature`, `base_model`,
+    `api_key`, `api_base`, etc.) plus `model_kwargs` to `litellm.completion()`.
+    LiteLLM-only params (`reasoning_effort`, `api_version`,
+    `allowed_openai_params`) MUST live in `model_kwargs`.
+    """
+    kwargs: dict[str, Any] = {"max_retries": max_retries}
+    model_kwargs: dict[str, Any] = {}
+    if timeout is not None:
+        kwargs["request_timeout"] = timeout
+
+    # Whether this provider receives `reasoning_effort` (groq/ollama/lmstudio
+    # currently have no effort UI in Settings and omit it).
+    send_effort = False
 
     if provider == "openai":
         litellm_model = f"openai/{model}"
         kwargs["api_key"] = credentials["api_key"]
         if credentials.get("base_url"):
             kwargs["api_base"] = credentials["base_url"]
-        effort_kind = "reasoning_effort"
+        send_effort = True
 
     elif provider == "azure":
         endpoint = credentials.get("endpoint", "")
@@ -250,25 +323,30 @@ def _create_model_litellm(
         resource = _extract_azure_resource_name(endpoint)
         kwargs["api_key"] = credentials["api_key"]
         if model.startswith("gpt-"):
-            litellm_model = f"azure/{credentials.get('deployment_name') or model}"
+            deployment = credentials.get("deployment_name")
+            litellm_model = f"azure/{deployment or model}"
             kwargs["api_base"] = f"https://{resource}.openai.azure.com"
-            kwargs["api_version"] = credentials.get("api_version", "2024-02-15-preview")
+            model_kwargs["api_version"] = credentials.get("api_version") or "2025-04-01-preview"
+            if deployment and deployment != model:
+                kwargs["base_model"] = model
         elif model.startswith("claude-"):
             litellm_model = f"azure_ai/{model}"
             kwargs["api_base"] = f"https://{resource}.services.ai.azure.com/anthropic"
             # Anthropic's extended/adaptive thinking counts thinking tokens against
-            # this same ceiling, so a low value can let high-effort reasoning consume
-            # the whole budget before any visible text/tool call is emitted.
-            kwargs["max_tokens"] = 65536
+            # this same ceiling; use the model's max output limit (up to 128k) so
+            # high/xhigh/max effort has headroom without exceeding older 64k models.
+            kwargs["max_tokens"] = model_max_output_tokens(litellm_model, model)
         else:
             litellm_model = f"azure_ai/{model}"
             kwargs["api_base"] = f"https://{resource}.services.ai.azure.com/openai/v1/"
-        effort_kind = "reasoning_effort"
+        send_effort = True
 
     elif provider == "gemini":
         litellm_model = f"gemini/{model}"
         kwargs["api_key"] = credentials["api_key"]
-        effort_kind = "gemini_budget" if model.startswith("gemini-2.5") else "reasoning_effort"
+        # litellm natively maps `reasoning_effort` to `thinkingConfig.thinkingBudget`
+        # on Gemini 2.5 and `thinkingConfig.thinkingLevel` on Gemini 3+/4.
+        send_effort = True
 
     elif provider == "groq":
         litellm_model = f"groq/{model}"
@@ -291,11 +369,10 @@ def _create_model_litellm(
     elif provider == "anthropic":
         litellm_model = f"anthropic/{model}"
         kwargs["api_key"] = credentials["api_key"]
-        # See the azure_ai/claude- branch above: thinking tokens draw from the
-        # same max_tokens ceiling, so this must leave headroom for high-effort
-        # reasoning plus visible output.
-        kwargs["max_tokens"] = 65536
-        effort_kind = "reasoning_effort"
+        # See azure_ai/claude- branch above: match the model's max_output_tokens
+        # (64k for Haiku 4.5, 128k for Claude 4.6/4.7/5.5).
+        kwargs["max_tokens"] = model_max_output_tokens(litellm_model, model)
+        send_effort = True
 
     elif provider == "togetherai":
         litellm_model = f"together_ai/{model}"
@@ -307,31 +384,64 @@ def _create_model_litellm(
         # only sees tool descriptions in the system prompt and "calls" them as text.
         # Force these params through; Together's API supports them natively. No-op for
         # plain chat (tools absent) and for already-supported models like Qwen.
-        kwargs["model_kwargs"] = {"allowed_openai_params": ["tools", "tool_choice"]}
-        # litellm also has NO reasoning_effort support data for together_ai at all
-        # (see providers/effort.py's togetherai carve-out), so that param would be
-        # silently dropped the same way without forcing it through below.
-        effort_kind = "reasoning_effort"
+        model_kwargs["allowed_openai_params"] = ["tools", "tool_choice"]
+        send_effort = True
 
     else:
         raise ValueError(f"Unknown provider: {provider}")
 
     resolved = None
-    if effort_kind is not None:
+    if send_effort:
         resolved = resolve_effort(provider, litellm_model, model, reasoning_effort)
-        if effort_kind == "gemini_budget":
-            budget = gemini_thinking_budget(resolved.effective)
-            if budget is not None:
-                kwargs["thinking_budget"] = budget
-        elif resolved.effective is not None:
-            kwargs["reasoning_effort"] = resolved.effective
-        if resolved.force_param:
-            # Append, never overwrite -- togetherai's model_kwargs above (the
-            # tools/tool_choice workaround) must survive intact.
-            model_kwargs = kwargs.setdefault("model_kwargs", {})
-            allowed = model_kwargs.setdefault("allowed_openai_params", [])
-            if "reasoning_effort" not in allowed:
-                allowed.append("reasoning_effort")
+        if resolved.base_model and not kwargs.get("base_model"):
+            kwargs["base_model"] = resolved.base_model
+        if resolved.effective is not None:
+            model_kwargs["reasoning_effort"] = resolved.effective
+            if resolved.force_param:
+                # Guard against double-sending on providers that translate
+                # `reasoning_effort` themselves (e.g. Anthropic turns it into
+                # `thinking` and rejects the raw key if also allow-listed).
+                litellm_prov, litellm_submodel = litellm_model.split("/", 1)
+                supported_params = (
+                    litellm.get_supported_openai_params(
+                        model=litellm_submodel,
+                        custom_llm_provider=litellm_prov,
+                        base_model=kwargs.get("base_model"),
+                    )
+                    or []
+                )
+                if "reasoning_effort" not in supported_params:
+                    allowed = model_kwargs.setdefault("allowed_openai_params", [])
+                    if "reasoning_effort" not in allowed:
+                        allowed.append("reasoning_effort")
+
+    if model_kwargs:
+        kwargs["model_kwargs"] = model_kwargs
+
+    # Omit `temperature` for models that deprecate/reject sampling params:
+    # - Claude 4.7+/5.5/Fable (`supports_sampling_params: False`) -- litellm still
+    #   forwards temperature=1.0, which newer Anthropic API versions reject with 400.
+    # - OpenAI/Azure reasoning models when reasoning is active (gpt-6*, gpt-5*, o1/o3/o4)
+    #   restrict sampling parameters.
+    # - Gemini 3+/4 when at the default 1.0 (avoids litellm DeprecationWarning on every call).
+    omit_temperature = not supports_sampling_params(litellm_model, model)
+    if (
+        not omit_temperature
+        and provider in ("openai", "azure")
+        and resolved is not None
+        and resolved.effective not in (None, "none")
+        and model.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+    ):
+        omit_temperature = True
+    if (
+        not omit_temperature
+        and provider == "gemini"
+        and model.startswith(("gemini-3", "gemini-4"))
+        and temperature == 1.0
+    ):
+        omit_temperature = True
+    if not omit_temperature:
+        kwargs["temperature"] = temperature
 
     chat = _TaggedChatLiteLLM(model=litellm_model, **kwargs)
     chat._wordllms_provider = provider

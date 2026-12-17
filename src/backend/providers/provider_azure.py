@@ -5,13 +5,13 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import AzureChatOpenAI, ChatOpenAI
 
 try:
-    from .effort import resolve_effort
-except ImportError:  # direct execution (python main.py)
-    from effort import resolve_effort
+    from .effort import resolve_effort, supports_sampling_params, model_max_output_tokens
+except ImportError:
+    from effort import resolve_effort, supports_sampling_params, model_max_output_tokens
 
 
 def _needs_responses_api(model: str) -> bool:
-    return model.startswith("gpt-5.")
+    return model.startswith(("gpt-5.", "gpt-6"))
 
 
 def _detect_model_type(model: str) -> str:
@@ -70,15 +70,18 @@ def _create_azure_openai_model(
     reasoning_effort: str = "medium",
 ) -> AzureChatOpenAI:
     """Azure OpenAI models (GPT series) via AzureChatOpenAI."""
+    resolved = resolve_effort("azure", f"azure/{model}", model, reasoning_effort)
     kwargs: dict[str, Any] = {
-        "azure_deployment": credentials.get("deployment_name", model),
+        "azure_deployment": credentials.get("deployment_name") or model,
         "azure_endpoint": f"https://{resource}.openai.azure.com",
         "api_key": credentials["api_key"],
-        "api_version": credentials.get("api_version", "2024-02-15-preview"),
-        "temperature": temperature,
+        "api_version": credentials.get("api_version") or "2025-04-01-preview",
         "max_retries": max_retries,
     }
-    kwargs["reasoning_effort"] = reasoning_effort
+    if resolved.effective is not None:
+        kwargs["reasoning_effort"] = resolved.effective
+    if not (resolved.effective not in (None, "none") and model.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))):
+        kwargs["temperature"] = temperature
     if _needs_responses_api(model):
         kwargs["use_responses_api"] = True
     if timeout is not None:
@@ -131,12 +134,12 @@ def _create_anthropic_model(
         "model": model,
         "api_key": credentials["api_key"],
         "anthropic_api_url": f"https://{resource}.services.ai.azure.com/anthropic",
-        "temperature": temperature,
-        # Thinking tokens draw from this same ceiling (see providers/base.py), so it
-        # must leave headroom for high-effort reasoning plus visible output.
-        "max_tokens": 65536,
+        # Match the model's max_output_tokens (64k on Haiku 4.5, 128k on Claude 4.6/4.7/5.5).
+        "max_tokens": model_max_output_tokens(f"azure_ai/{model}", model),
         "max_retries": max_retries,
     }
+    if supports_sampling_params(f"azure_ai/{model}", model):
+        kwargs["temperature"] = temperature
     resolved = resolve_effort("azure", f"azure_ai/{model}", model, reasoning_effort)
     if resolved.effective is not None:
         kwargs["effort"] = resolved.effective

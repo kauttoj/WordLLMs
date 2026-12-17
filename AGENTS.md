@@ -1,10 +1,14 @@
 # AGENTS.md
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+This file provides guidance to coding agents when working with code in this repository.
 
 ## Project Overview
 
-WordLLMs is a Microsoft Word Add-in that integrates AI and LLM Agent capabilities directly into Microsoft Word. It supports multiple AI providers (OpenAI, Azure OpenAI, Google Gemini, Groq, Ollama, LMStudio) and provides both chat mode and agent mode with document manipulation tools.
+WordLLMs is a Microsoft Word Add-in (Vue 3 + TypeScript frontend, Python FastAPI backend) that integrates AI chat, single-agent, and multi-agent LLM workflows directly into Microsoft Word with Office.js document manipulation tools. It supports **8 AI providers** (OpenAI, Anthropic, Azure OpenAI / Azure AI Services, Google Gemini, Groq, Together AI, Ollama, LM Studio) and external MCP servers.
+
+## Run Environment
+
+Windows 11. **Always** use the repo virtualenv explicitly for Python commands — `.venv\Scripts\python.exe` and `.venv\Scripts\pip.exe` — rather than bare `python`/`pip`.
 
 ## Development Commands
 
@@ -13,7 +17,7 @@ WordLLMs is a Microsoft Word Add-in that integrates AI and LLM Agent capabilitie
 yarn dev          # Start dev server on port 3000
 yarn build        # Production build to /dist
 yarn serve        # Preview production build on port 3000
-yarn lint         # Run ESLint
+yarn lint         # Run ESLint (note: use `npx eslint src/frontend` to skip root/venv files)
 yarn lint:fix     # Run ESLint with auto-fix
 yarn lint:style   # Run Stylelint on Vue/CSS files
 yarn lint:dpdm    # Check for circular dependencies
@@ -21,37 +25,31 @@ yarn lint:dpdm    # Check for circular dependencies
 
 ### Backend (Python FastAPI Server)
 ```bash
-cd src/backend
-pip install -r requirements.txt  # Install dependencies
-python main.py                   # Start backend on port 8000
+# From project root (using repo virtualenv)
+.venv\Scripts\pip.exe install -r requirements.txt
+.venv\Scripts\python.exe src/backend/main.py          # Start backend on port 8000
 # or
-uvicorn main:app --reload        # Start with auto-reload
+.venv\Scripts\uvicorn.exe src.backend.main:app --host 0.0.0.0 --port 8000 --reload
 ```
+
+### Live LLM Testing Policy
+If a test makes **real** API calls, use the cheapest Haiku model and the minimum number of calls needed to prove the point. Never loop, benchmark, or fan out against a paid model when a stub or single call suffices.
 
 ## Architecture
 
 ### Core Technologies
 - **Vue 3** with Composition API and TypeScript
-- **LangChain** for AI model orchestration and agent system
-- **FastAPI** (Python) for optional backend server execution
-- **Office.js** for Word document interaction
-- **Dexie/IndexedDB** for conversation checkpoint persistence
 - **Vite** + **TailwindCSS v4** for build and styling
+- **Office.js** for Word document interaction and per-document settings (`Office.context.document.settings`)
+- **FastAPI** (Python) backend with SSE streaming and static asset serving from `/dist`
+- **LangChain** + **LangGraph** for agent and multi-agent orchestration
+- **LiteLLM** (`langchain-litellm` / `litellm`) for unified provider access, token counting, reasoning-effort capabilities, and cost calculation
+- **SQLite** + **profile-folder JSON files** (`profile_store.py`, `conversation_store.py`, `attachment_store.py`) for all persistent data
 
-### Execution Modes
-
-The application supports **two execution modes**:
-
-1. **Backend Mode (Default)**: LLM requests are processed by a Python FastAPI server
-   - Controlled by `isBackendEnabled()` in `src/frontend/api/union.ts` (defaults to `true`)
-   - Backend URL configurable via `setBackendUrl()`, defaults to same origin
-   - Uses Server-Sent Events (SSE) for streaming responses
-   - Better for production: reduces browser memory usage, enables server-side tools
-
-2. **Browser Mode (Fallback)**: LLM requests execute directly in the browser
-   - Uses LangChain.js running client-side
-   - Useful for development/debugging or when backend unavailable
-   - Toggle with `setBackendEnabled(false)` in localStorage
+### Execution Model
+All LLM requests run on the Python FastAPI backend and stream to the frontend over Server-Sent Events (SSE).
+- **Browser Mode is deprecated**: `src/frontend/api/union.ts` is a thin shim that forwards everything to `src/frontend/api/backend.ts`. No client-side LangChain models or tools remain.
+- Backend URL defaults to same origin (`""`) in `src/frontend/api/config.ts` and can be overridden via `setBackendUrl('http://localhost:8000')` for separate dev servers.
 
 ### Key Directories
 
@@ -59,100 +57,128 @@ The application supports **two execution modes**:
 ```
 src/frontend/
 ├── api/
-│   ├── union.ts        # Execution mode routing (backend vs browser)
-│   ├── backend.ts      # Backend API client with SSE streaming
-│   ├── checkpoints.ts  # IndexedDBSaver - persists LangGraph checkpoints via Dexie
-│   ├── common.ts       # Word document insertion helpers
-│   └── types.ts        # Provider option interfaces
+│   ├── backend.ts            # Backend API client with SSE streaming (parseSSEStream)
+│   ├── config.ts             # Backend URL configuration (leaf module)
+│   ├── profile.ts            # Profile bootstrap + localStorage write-through sync
+│   ├── toolManifest.ts       # GET /api/tools cache + strict parity check vs wordToolExecutors
+│   ├── toolNames.ts          # camelCase <-> snake_case mapping (MCP passthrough)
+│   ├── modelCapabilities.ts  # GET /api/model-capabilities cache for reasoning effort
+│   ├── union.ts              # Thin legacy shim forwarding to backend.ts
+│   ├── common.ts             # Word document insertion helpers
+│   └── types.ts              # Provider/agent/multiagent option interfaces
 ├── utils/
-│   ├── wordTools.ts    # Office.js executors for the 28 Word tools (wordToolExecutors)
-│   ├── generalTools.ts # General agent tools (web search, fetch, math, date)
-│   ├── settingPreset.ts # Settings schema with localStorage persistence
-│   └── constant.ts     # Available models per provider
+│   ├── wordTools.ts          # Office.js executors for the 28 Word tools (wordToolExecutors)
+│   ├── wordFormatter.ts      # Markdown-to-Word formatting helpers
+│   ├── generalTools.ts       # GeneralToolName union type (implementations live in backend)
+│   ├── documentSettings.ts   # Per-document active threadId in Office.context.document.settings
+│   ├── settingPreset.ts      # Declarative settings schema + defaults
+│   ├── enum.ts               # localStorage key constants
+│   └── constant.ts           # Providers, model lists, default Quick Actions & System Prompts
 ├── pages/
-│   ├── HomePage.vue    # Main chat/agent interface
-│   └── SettingsPage.vue
-├── components/         # Reusable UI components
-└── i18n/locales/       # en.json, zh-cn.json (ESLint enforces sorted keys)
+│   ├── HomePage.vue          # Main Ask / Agent / MultiAgent interface
+│   ├── SettingsPage.vue      # 7-tab settings UI (General, API, Multi-Agent, Quick Actions, System Prompts, Tools, MCP)
+│   └── checkPointsPage.vue   # Conversation history drawer/list component
+├── components/               # Reusable UI components (MultiAgentSettings, SettingCard, etc.)
+└── i18n/locales/             # en.json, zh-cn.json (ESLint enforces sorted keys)
 ```
 
 #### Backend (Python/FastAPI)
 ```
 src/backend/
-├── main.py             # FastAPI app with SSE endpoints (/api/chat, /api/agent, /api/multiagent)
-├── schemas.py          # Pydantic request/response models
-├── conversation_store.py  # Unified consigliere conversation history (in-memory)
+├── main.py                   # FastAPI app, SSE & REST endpoints, lifespan MCP startup, static serving
+├── schemas.py                # Pydantic request/response models
+├── profile_store.py          # Active profile folder ownership, DATA_VERSION compatibility check
+├── conversation_store.py     # SQLite-backed unified consigliere history + GUI display threads
+├── attachment_store.py       # Per-conversation server-side attachment storage (150 MB upload cap)
+├── file_processing.py        # MarkItDown parsing + single user-content composer
+├── image_proxy.py            # SSRF-guarded remote image fetcher + Pillow PNG transcoder
+├── pricing.py                # litellm cost calculation + model_costs.json overrides
+├── mcp_integration/
+│   └── client_manager.py     # Dedicated-task stdio MCP client & LangChain tool wrapper
 ├── prompts/
-│   ├── __init__.py     # Package init
-│   └── system_prompts.py  # All system prompt generation functions (chat, agent, multiagent)
+│   └── system_prompts.py     # All system prompt generators (chat, agent, multiagent, inject_behavior, inject_document)
 ├── agents/
-│   ├── chat_agent.py   # LangGraph agent execution (stream_chat, stream_agent)
-│   └── chat_multiagent.py  # Multi-expert orchestration (parallel & collaborative modes)
+│   ├── chat_agent.py         # stream_chat, stream_agent, resume_agent, ThinkingRouter, TodoWrite support
+│   ├── chat_multiagent.py    # Parallel & collaborative multi-expert orchestration + ToolBroker
+│   ├── context.py            # Model-specific token counting, trimming, stale doc-read dedup
+│   ├── llm_retry.py          # Sync/async timeout enforcement + tenacity / LangGraph RetryPolicy
+│   └── utils.py              # Content text extraction & stop-reason normalization
 ├── providers/
-│   ├── base.py         # Model factory (create_model)
-│   ├── provider_openai.py
-│   ├── provider_azure.py
-│   ├── provider_gemini.py
-│   ├── provider_groq.py
-│   ├── provider_ollama.py
-│   └── provider_lmstudio.py
+│   ├── base.py               # Unified ChatLiteLLM factory (create_model) + WORDLLMS_USE_LEGACY=1 fallback
+│   ├── effort.py             # Reasoning-effort capability resolution + model_efforts.json overrides
+│   └── provider_*.py         # Legacy per-provider modules (openai, anthropic, azure, gemini, groq, togetherai, ollama, lmstudio)
 └── tools/
-    ├── __init__.py     # Tool registry (AVAILABLE_TOOLS)
-    ├── web.py          # web_search_tool, fetch_url_tool
-    ├── calculator.py   # calculate_tool (safe math eval)
-    └── date.py         # get_current_date_tool
+    ├── __init__.py           # Tool registry (SERVER_TOOLS, CLIENT_TOOLS, ALL_TOOLS, category splits)
+    ├── word_tools.py         # Single source of truth for all 28 client-side Word tool schemas
+    ├── web.py                # web_search (Tavily API), fetch_url
+    ├── calculator.py         # calculate_tool (safe math eval)
+    └── date.py               # get_current_date_tool
 ```
 
 ### AI Provider Integration
 
-**Backend Mode (Default)**:
-- `src/frontend/api/backend.ts` handles all API communication via SSE streaming
-- `streamChatFromBackend()` and `streamAgentFromBackend()` send requests to FastAPI endpoints
-- Backend `create_model()` in `src/backend/providers/base.py` instantiates LangChain models
-- Supports: OpenAI, Azure OpenAI, Google Gemini, Groq, Ollama, LMStudio
+- `src/backend/providers/base.py` routes all 8 providers (`openai`, `anthropic`, `azure`, `gemini`, `groq`, `togetherai`, `ollama`, `lmstudio`) through `_TaggedChatLiteLLM` (`langchain-litellm`) by default.
+- `litellm.drop_params = True` is enabled globally (a deliberate exception to fail-loud) so unsupported provider params are dropped cleanly; `WORDLLMS_USE_LEGACY=1` falls back to legacy per-provider LangChain classes.
+- Provider quirks handled in `providers/base.py`:
+  - **Signature preservation**: `_TaggedChatLiteLLM._create_message_dicts()` re-attaches `provider_specific_fields` (Gemini 3/4 `thought_signature`) on assistant messages and tool calls, and `ConversationStore._serialize_message()` persists `additional_kwargs` (`provider_specific_fields`, `thinking_blocks`, `reasoning_items`, `reasoning_content`) across SQLite turns.
+  - **Sampling param gating**: `temperature` is omitted when `supports_sampling_params` is `False` (Claude 4.7+/5.5/Fable), on active-reasoning OpenAI/Azure GPT-5/6/o-series models, and on Gemini 3+/4 at default `1.0`.
+  - **Azure**: 3-way dispatch (`gpt-*` → Azure OpenAI with default `api_version="2025-04-01-preview"`, `claude-*` → Azure AI Anthropic with dynamic `max_tokens` up to `128000`, other models → Azure AI OpenAI-compatible v1).
+  - **Anthropic**: dynamic `max_tokens` via `model_max_output_tokens()` (`64000` on Haiku 4.5, `128000` on Claude 4.6/4.7/5.5) to leave full headroom for adaptive thinking.
+  - **Gemini**: passes `reasoning_effort` via `model_kwargs` for all Gemini generations — `litellm` natively maps it to `thinkingConfig.thinkingBudget` on Gemini 2.5 and `thinkingConfig.thinkingLevel` on Gemini 3+/4 (including `minimal` on Gemini 3 Flash and `xhigh` on Gemini 4 Neon/Hydrogen).
+  - **Together AI**: forces `allowed_openai_params=["tools", "tool_choice"]` (and `reasoning_effort` only when litellm lacks capability metadata for that model) so models absent from litellm's static allowlist still get native tool calling.
+  - **Strict kwarg forwarding**: `_TaggedChatLiteLLM` enforces `extra="forbid"` with Pydantic `PrivateAttr` tags; LiteLLM-only params (`reasoning_effort`, Azure `api_version`, `allowed_openai_params`) live in `model_kwargs`, and `timeout` maps to `request_timeout`.
+  - **Ollama / LM Studio**: `RUNNING_IN_DOCKER=1` rewrites `localhost`/`127.0.0.1` to `host.docker.internal`; local providers automatically get a 10× timeout multiplier in `main.py`.
+- Helper functions: `get_provider()`, `get_model_name()`, `get_effective_effort()`, `bind_tools_compat()`, `with_structured_output_compat()`.
 
-**Browser Mode (Fallback)**:
-- `src/frontend/api/union.ts` contains `ModelCreators` factory for browser-side LangChain models
-- Direct browser execution of LangChain.js
-- Used when backend is disabled or unavailable
+### Reasoning Effort
+
+`src/backend/providers/effort.py` is the single source of truth for reasoning-effort capabilities, backing both `GET /api/model-capabilities` (used by `SettingsPage.vue` and `MultiAgentSettings.vue`) and runtime clamping in `providers/base.py`.
+- Effort ladder: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+- Precedence: (1) `model_efforts.json` `supported_efforts` → `override`; (2) `model_efforts.json` `base_model` alias; (3) litellm capability map via `litellm.litellm_core_utils.reasoning_effort_capability.resolve_supported_reasoning_efforts()` → `litellm` (honoring `reasoning_effort_levels`, all `supports_*_reasoning_effort` flags, `default_reasoning_effort`, and bare-twin inheritance; keeping `minimal` only when explicitly declared; excluding `none` on `thinking_always_on` / Gemini 4 always-on models and `max` on OpenAI/Azure Chat Completions; Together AI falls through to conservative fallback when litellm has no reasoning metadata for that model); (4) longest-substring base-model inference → `inferred`; (5) conservative `none/low/medium/high` → `fallback`.
+- Cases `inferred`/`fallback` pass `base_model` (when inferred) and force `reasoning_effort` through via `allowed_openai_params` only when not already in `litellm.get_supported_openai_params()`, show an amber notice in Settings, and omit the effort tag from the cost footer (since confirmation is not guaranteed).
+- `model_efforts.json` is read fresh per lookup (no restart needed); a malformed file is logged and ignored, never fatal.
+- Multi-agent roles inherit effort from provider settings unless overridden per role.
 
 ### Agent Tools System
 
-**Backend Mode**:
-- Server-side tools in `src/backend/tools/`:
-  - `web_search` - DuckDuckGo search
-  - `fetch_url` - HTTP requests with HTML-to-text conversion
-  - `calculate` - Safe math evaluation
-  - `get_current_date` - Date/time information
-- Tool names converted between camelCase (frontend) and snake_case (backend) by `toBackendName()` / `toFrontendName()` in `src/frontend/api/toolNames.ts`
-- Word manipulation tools remain browser-side (Office.js requires browser context)
-
 **Tool definitions — single source of truth**:
-- `src/backend/tools/word_tools.py` owns every Word tool's name, description, JSON
-  schema and category (`read` / `select` / `write`). Nothing else defines them.
-- `GET /api/tools` publishes the manifest (`name`, `description`, `kind`, `category`);
-  `src/frontend/api/toolManifest.ts` caches it and asserts parity against
-  `wordToolExecutors` in both directions, failing loudly on drift.
-- The frontend holds executors only — no Zod schemas, no descriptions, no i18n keys
-  for tool names. Settings and read-only filtering read the manifest.
+- `src/backend/tools/word_tools.py` owns all **28 client-side Word tools** (`READ_TOOLS`: 6, `SELECT_TOOLS`: 4, `WRITE_TOOLS`: 18) — name, description, JSON schema, and category (`read` / `select` / `write`), enforced by `assert len(CLIENT_TOOL_CATEGORY) == len(CLIENT_TOOLS) == 28`.
+- `GET /api/tools` publishes the manifest (`name`, `description`, `kind`, `category`); `src/frontend/api/toolManifest.ts` caches it and asserts bidirectional parity against `wordToolExecutors`, failing loudly on drift.
+- The frontend holds Office.js executors only (`src/frontend/utils/wordTools.ts`) — no schemas, descriptions, or i18n keys for tool names.
+- `insert_image` fetches URLs in the browser first and falls back to `GET /api/proxy/image` (`src/backend/image_proxy.py`), which enforces SSRF public-IP checks and transcodes non-native formats (WEBP, AVIF, etc.) to PNG via Pillow.
 
-**Browser Mode**: deprecated. `src/frontend/api/union.ts` is a thin shim that forwards
-everything to the backend; no client-side LangChain models or tools remain.
+**Server-side tools** (`src/backend/tools/`):
+- `web_search` — Tavily API search (requires `tavilyApiKey`; skipped if key is unset)
+- `fetch_url` — HTTP fetch with HTML-to-text extraction
+- `calculate` — safe math expression evaluation
+- `get_current_date` — local/UTC/ISO/Unix date-time
+- `write_todos` — opt-in single-agent TodoWrite tool (`enable_todos`, from `langchain.agents.middleware.todo`), injected directly in `chat_agent.py`
+
+**Name mapping**: `toBackendName()` / `toFrontendName()` in `src/frontend/api/toolNames.ts` converts camelCase ↔ snake_case for Word and general tools, while passing `mcp_*` names through untouched.
+
+### MCP Integration
+
+`src/backend/mcp_integration/client_manager.py` manages external stdio MCP servers (persisted in `<profile>/mcp_servers.json`):
+- Each connected server owns one dedicated `asyncio.Task` (`_session_owner`) that enters and exits the `AsyncExitStack` (required by anyio's cancel-scope task affinity).
+- Wrapped tools are named `mcp_<sanitized_server_name>_<tool>` (clamped to 64 chars with SHA-1 suffix; prefix collisions rejected on add/update), passing MCP `inputSchema` verbatim as a JSON-schema dict.
+- Missing/disconnected MCP tools are skipped and surfaced as SSE `warning` events (never fatal).
+- Every LangGraph `tool_node` is `async` (`await tool.ainvoke(...)`) because MCP `StructuredTool`s are coroutine-only.
+- Per-tool enablement uses `enabledMcpTools` + `knownMcpTools` so reconnecting never re-enables a tool the user opted out of.
 
 ### Conversation History (Consigliere Model)
 
-The backend uses a unified "consigliere" model for cross-mode message history, implemented in `src/backend/conversation_store.py`. This allows seamless switching between chat, agent, and multiagent modes within the same conversation session.
+Implemented in `src/backend/conversation_store.py` (SQLite WAL-mode DB at `<profile>/conversations.db`, in-memory read cache, per-conversation threading locks):
 
-**Core concept**: Chat LLM, single agent, overseer, and synthesizer are all the same "consigliere" persona sharing one long-term history. Experts are temporary workers scoped to a single multiagent task — their messages never enter long-term history.
+**Core concept**: Chat LLM, single agent, overseer, and synthesizer are all the same "consigliere" persona sharing one long-term history. Experts are task-scoped workers whose messages never enter long-term history.
 
 **Two separate histories exist**:
-- **Frontend `history` array** (`HomePage.vue`): GUI display only. Shows everything including expert messages, tool calls, intermediate overseer decisions. This is what the user sees.
-- **Backend `ConversationStore`**: LLM context. Only stores consigliere-relevant messages. This is what gets sent to models.
+- **Frontend `history` array** (`HomePage.vue`, saved to SQLite `threads` table via `/api/threads`): GUI display only. Shows everything including expert messages, tool calls, and overseer decisions.
+- **Backend `ConversationStore` (`entries` table)**: LLM context only. Stores consigliere-relevant messages.
 
-**Visibility rules** (`ConversationStore`):
+**Visibility rules**:
 - `"public"` — User messages + consigliere final text responses. Visible to all consigliere personas.
-- `"consigliere"` — Tool interactions (AIMessage with tool_calls + ToolMessage results) from chat/agent/overseer/synthesizer. Visible to consigliere personas but never to experts.
-- Expert tool calls and intermediate messages are never stored in ConversationStore — they live only in LangGraph state during the active task.
+- `"consigliere"` — Tool interactions (`AIMessage` with `tool_calls` + `ToolMessage` results) from chat/agent/overseer/synthesizer. Visible to consigliere personas, never to experts.
+- Expert tool calls and intermediate messages are never stored in `ConversationStore`.
 
 **What gets stored per mode**:
 | Mode | Stored in ConversationStore |
@@ -163,228 +189,129 @@ The backend uses a unified "consigliere" model for cross-mode message history, i
 | Collaborative | user message (public) + overseer final answer (public) + overseer tool interactions (consigliere) |
 
 **What each persona sees**:
-- **Chat/Agent/Overseer/Synthesizer**: Full consigliere history via `get_history_for_consigliere()` — all `public` + `consigliere` entries from all past turns
-- **Experts**: Only the current task's user query + peer discussion + own tool chain (no cross-turn history, no other persona's tool calls)
-
-**Example conversation flow**:
-```
-Turn 1 (agent mode):
-  [user] "Write me a title"           → stored as public
-  [agent tool calls]                   → stored as consigliere
-  [agent] "I wrote a title"           → stored as public
-
-Turn 2 (parallel multiagent):
-  [user] "Suggest an abstract"        → stored as public
-  [expert 1 tools + response]         → NOT stored (task-scoped only)
-  [expert 2 tools + response]         → NOT stored (task-scoped only)
-  [synthesizer tool calls]            → stored as consigliere
-  [synthesizer] "Combined response"   → stored as public
-
-Turn 3 (chat mode):
-  Chat LLM sees: turn 1 user + agent tools + agent response
-                 + turn 2 user + synthesizer tools + synthesizer response
-  Experts would see: ONLY the new user query
-```
+- **Chat/Agent/Overseer/Synthesizer**: Full consigliere history via `get_history_for_consigliere()`.
+- **Experts**: Current task's user query + peer discussion + own tool chain (or cross-turn public history when `expert_full_history=True`).
 
 **Key methods** (`ConversationStore`):
-- `start_turn(conversation_id)` → increments turn counter, returns turn number
-- `add_user_message(...)` → stores user message as `public`
-- `add_public_response(...)` → stores final assistant response as `public`
-- `add_consigliere_messages(...)` → stores tool interactions as `consigliere`
-- `get_history_for_consigliere(conversation_id)` → returns all entries (public + consigliere)
-- `rollback_turn(conversation_id, turn)` → removes all entries from a failed turn
+`start_turn`, `add_user_message`, `add_public_response`, `add_consigliere_messages`, `get_history_for_consigliere`, `get_context_stats`, `rollback_turn`, `rollback_response`, `edit_user_message`, `truncate_from_turn`, `fork_conversation`, `save_thread`, `get_thread`, `list_threads`, `delete_thread`, `switch_database`.
 
-**Frontend sends only the new user message** (+ system message if custom prompt). All prior context comes from ConversationStore on the backend. The `conversationId` parameter (derived from `threadId` in `HomePage.vue`) links requests across mode switches.
+**Frontend sends only the new user message** (+ system message if custom prompt). All prior context comes from `ConversationStore`, keyed by `conversationId` (from `threadId`, persisted per Word document in `Office.context.document.settings` via `src/frontend/utils/documentSettings.ts`).
 
-### Checkpoint Persistence
+### File Attachments
 
-`IndexedDBSaver` in `src/frontend/api/checkpoints.ts` implements LangGraph's `BaseCheckpointSaver` to persist conversation state in IndexedDB via Dexie, enabling conversation history restoration.
+Attachment bytes are uploaded once via `POST /api/attachments` and stored server-side in `<profile>/attachments/<conversation_id>/` (`attachment_store.py`, 150 MB per-upload cap).
+- Text/document files are parsed untruncated via MarkItDown (`file_processing.py`); images are stored as raw bytes.
+- Downstream requests (`/api/chat`, `/api/agent`, `/api/multiagent`, `/api/conversation/edit`) pass `{id, filename}` refs only. `inject_attachments()` resolves refs and calls `compose_user_content()` applying `attachment_char_limit` at injection time.
+- Unresolvable attachment IDs return HTTP `400` (never silently dropped). `GET /api/threads` annotates refs with `available: bool`.
+- Forking copies the attachment folder (`copy_conversation`), deleting a thread removes it, and startup/profile switch runs `sweep_orphans()`.
 
 ### Backend Communication & Error Handling
 
-**Server-Sent Events (SSE) Streaming**:
-- Backend streams responses using SSE format: `event: <type>\ndata: <json>\n\n`
-- Event types: `text`, `tool_call`, `tool_result`, `error`, `done`
-- `parseSSEStream()` in `src/frontend/api/backend.ts` parses events and invokes callbacks
-- Accumulates `fullContent` for text events (backend sends accumulated content per event)
+**SSE Streaming**:
+- Format: `event: <type>\ndata: <json>\n\n`
+- Event types: `text`, `thinking`, `tool_call`, `client_tool_call`, `message`, `overseer_decision`, `turn`, `warning`, `error`, `done`.
+- `parseSSEStream()` in `src/frontend/api/backend.ts` parses events and dispatches callbacks.
 
-**Error Handling Philosophy** (per AGENTS.md coding principles):
-- **Fail loudly**: All errors propagate to user, no silent catches
-- Network errors display actual error messages (not generic "Something went wrong")
-- SSE parse failures break processing loop and show error
-- HTTP errors include status code and response text
-- Diagnostic logging at each pipeline stage for debugging
+**Error Handling Philosophy**:
+- **Fail loudly**: Errors propagate to the user with the real error message — no silent catches, no generic "Something went wrong".
+- SSE parse failures break the loop and surface; HTTP errors include status code and body.
+- Only deliberate exceptions: cost computation (`pricing.py`) and `litellm.drop_params = True`.
 
-**Streaming Control**:
-- `ENABLE_STREAM` flag in `src/backend/agents/chat_agent.py` (line 17)
-- When `False`: Full response accumulated before sending (easier debugging)
-- When `True`: Incremental chunks streamed as generated (better UX)
+**Streaming & Thinking Control**:
+- `ENABLE_STREAM` flag in `src/backend/agents/chat_agent.py` (line 33).
+- `ThinkingRouter` routes `<think>...</think>` blocks into `thinking` vs `text` SSE events (`filter_thinking`, default `true`; configurable for LM Studio via `lmstudioFilterThinking`).
+- `context.py` handles model-specific token counting, message trimming (reserving 20% for output, atomic tool-call segments), and deduplicating older `get_document_content` tool outputs.
 
-**Thinking Tag Filtering** (for reasoning models like DeepSeek-R1):
-- `ThinkingFilter` class filters `<think>...</think>` blocks from LLM responses
-- Controlled by `filter_thinking` parameter (boolean, default: `true`)
-- For LMStudio provider, configurable via GUI checkbox: Settings → LMStudio → "Filter Thinking Blocks"
-- When enabled: Removes internal reasoning tokens from streamed responses
-- When disabled: Shows full reasoning process including thinking blocks
-- Works in both streaming and non-streaming modes
+### Agent & Multi-Agent System
+
+**Single Agent** (`src/backend/agents/chat_agent.py`):
+- LangGraph `StateGraph` with `agent` → `tools` loop, `MemorySaver` checkpointer, and `LLM_RETRY_POLICY` (1 initial + 3 retries, including `TimeoutError`, failing fast on non-retryable litellm 4xx errors).
+- `agent_node`: trims context, binds server + client tools via `bind_tools_compat()`, retries empty responses up to `MAX_EMPTY_RETRIES=2`.
+- `tool_node` (async): executes `write_todos` and server/MCP tools inline; calls `interrupt()` for client-side Word tools, resumed via `resume_agent()`.
+- Iteration limit: `recursion_limit` (default: `120`, GUI range `1–500` in Settings → General → "Agent Max Iterations").
+- Opt-in **TodoWrite** (`enable_todos=True`): binds `write_todos` and appends `WRITE_TODOS_SYSTEM_PROMPT`.
+
+**Multi-Agent** (`src/backend/agents/chat_multiagent.py`):
+- 2–4 experts + Overseer/Synthesizer (+ optional Formatter for legacy collaborative mode).
+- **Parallel mode**: experts run concurrently via `ToolBroker` (batching client tool calls) or sequentially when `use_expert_parallelization=False`; Synthesizer aggregates and acts.
+- **Collaborative mode**: multi-round discussion (1–50 rounds, default 3) with per-expert private memory, Combined (tools + JSON schema) or Legacy (`<public>`/`<private>` XML tags + formatter fallback) operating mode, and Overseer evaluation + final action phase.
+- Tool split derived in `main.py` from `CLIENT_TOOL_CATEGORY`: experts receive `read` + `select` + server/MCP tools; supervisors receive the full enabled tool list.
+
+**System Prompts** (`src/backend/prompts/system_prompts.py`):
+- `generate_chat_system_prompt(language)`
+- `generate_agent_system_prompt(language, tools=None, enable_todos=False)`
+- `generate_multiagent_expert_prompt(...)`
+- `generate_multiagent_synthesizer_prompt(language, tools=None)` + `format_expert_responses_message(...)`
+- `generate_multiagent_overseer_prompt(...)` & `generate_multiagent_overseer_final_prompt(...)`
+- `inject_behavior(prompt, behavior)` — injects active Role/System Prompt preset as `# Behavior`
+- `inject_document(prompt, document)` — appends current Word document in `<document>` tags (Chat mode "Include Document", per-turn, never persisted)
+
+**Important**: Never name a local wrapper the same as an imported library function (e.g., `create_agent`) to avoid infinite recursion.
 
 ## Important Patterns
 
-### Frontend
-- The app initializes inside `Office.onReady()` callback in `main.ts`
-- Path alias `@/` maps to `src/frontend/` directory
-- Settings use localStorage with keys defined in `src/frontend/utils/enum.ts`
-- i18n locale files must have sorted keys (ESLint rule enforced)
-- `async_hook.js` is a polyfill stub for LangChain browser compatibility
+### Frontend & Settings System
+- App boots via `bootstrapProfile()` then mounts inside `Office.onReady()` (or directly outside Word) in `src/frontend/main.ts`.
+- Path alias `@/` maps to `src/frontend/`.
+- i18n locale files (`en.json`, `zh-cn.json`) must have sorted keys (enforced by ESLint).
+- Declarative settings in `src/frontend/utils/settingPreset.ts` (`'input'`, `'select'`, `'inputNum'`, `'checkbox'`); provider-prefixed keys render only for that provider.
+- **Adding a new setting**:
+  1. Add key to `src/frontend/utils/enum.ts`
+  2. Add key to `PROFILE_SETTING_KEYS` (and `JSON_ENCODED_KEYS` if JSON-encoded) in `src/frontend/api/profile.ts` if it should persist in `settings.json`
+  3. Register in `Setting_Names` and `settingPreset` in `src/frontend/utils/settingPreset.ts`
+  4. Add i18n labels in `src/frontend/i18n/locales/{en,zh-cn}.json` (keep keys sorted)
+  5. Wire through `api/types.ts`, `pages/HomePage.vue`, `api/backend.ts`, `src/backend/schemas.py`, and backend logic
 
-### Settings System
-**Declarative Settings Architecture**:
-- Settings defined in `src/frontend/utils/settingPreset.ts` with type, default value, and localStorage keys
-- `SettingsPage.vue` dynamically renders settings based on provider prefix and setting type
-- Settings flow: GUI → localStorage → provider options → request body → backend
+## Profile Folder Persistence & Docker Deployment
 
-**Setting Types**:
-- `'input'`: Text input fields
-- `'select'`: Dropdown menus
-- `'inputNum'`: Number input fields
-- `'checkbox'`: Boolean checkboxes (added for `lmstudioFilterThinking`)
+### Profile Folder (`src/backend/profile_store.py`)
+All persistent user data lives in one **profile folder** on disk. Startup resolution order:
+1. `WORDLLMS_PROFILE_DIR` env var
+2. `DATA_DIR` env var (Docker / legacy)
+3. `~/.wordllms/profile.json` pointer file
+4. Default `~/Documents/WordLLMs`
 
-**Provider-Specific Settings**:
-- Settings with provider prefix (e.g., `lmstudio*`) automatically appear only for that provider
-- Example: `lmstudioFilterThinking` only shows when LMStudio is selected
-- Helper functions: `inputSetting()`, `selectSetting()`, `inputNumSetting()`, `checkboxSetting()`
-
-**Adding New Settings**:
-1. Add localStorage key to `src/frontend/utils/enum.ts`
-2. Register setting in `Setting_Names` array and `settingPreset` object
-3. Add i18n labels to `src/frontend/i18n/locales/{en,zh-cn}.json`
-4. Add TypeScript type to relevant interface in `src/frontend/api/types.ts`
-5. Include in provider options in `src/frontend/pages/HomePage.vue`
-6. Add to request body interfaces in `src/frontend/api/backend.ts`
-7. Add to Pydantic schema in `src/backend/schemas.py`
-8. Use in backend logic (e.g., `src/backend/agents/chat_agent.py`)
-
-### Backend Integration
-- Backend URL defaults to same origin (empty string) for production
-- Can be overridden with `setBackendUrl('http://localhost:8000')` for dev
-- `isBackendEnabled()` checks localStorage `'useBackend'` key (defaults to `true`)
-- Frontend converts provider name `'official'` → `'openai'` for backend
-- Tool names mapped: `fetchWebContent` → `fetch_url`, `searchWeb` → `web_search`, etc.
-- API credentials extracted from provider option objects and sent to backend
-- Console logging with `[Backend]` and `[HomePage]` prefixes for debugging
-
-### Agent System
-**Single Agent** (`src/backend/agents/chat_agent.py`):
-- LangGraph `StateGraph` with `agent` → `tools` loop, compiled with `MemorySaver` checkpointer
-- `agent_node`: Binds server + client tools to model, invokes LLM
-- `tool_node`: Executes server tools inline, uses `interrupt()` for client-side Word tools
-- Agent execution controlled by `recursion_limit` parameter (default: 25, range: 1-100)
-- Configurable via GUI: Settings → General → "Agent Max Iterations"
-
-**Agent Functions**:
-- `stream_chat()`: Simple chat streaming (no tools), stores to ConversationStore
-- `stream_agent()`: Streams agent responses with tool calls using SSE, stores to ConversationStore
-- `resume_agent()`: Resumes paused agent after client tool execution
-- All functions accept `conversation_id` + `conversation_store` for unified history
-
-**System Prompts** (`src/backend/prompts/system_prompts.py`):
-All system prompts are centralized in a single file for easier maintenance:
-- **Chat Mode**: `generate_chat_system_prompt(language)` - Simple 30-word prompt
-- **Agent Mode**: `generate_agent_system_prompt(language, surgical_updates)` - Comprehensive 600-word prompt with tool instructions
-- **MultiAgent Expert**: `generate_multiagent_expert_prompt(expert_name, expert_index, total_experts, round_num, use_memory, memory_content, mode)` - Context-aware prompts for parallel/collaborative modes
-- **MultiAgent Synthesizer**: `generate_multiagent_synthesizer_prompt(expert_responses)` - Aggregation prompts (with or without explicit expert feedback)
-- **MultiAgent Overseer**: `generate_multiagent_overseer_prompt(total_experts, current_round, max_rounds)` - Evaluation prompts for collaborative mode
-- **Custom Prompts**: Quick actions and saved prompts are sent from frontend as system messages
-
-**Prompt Injection Logic** (`src/backend/agents/chat_agent.py`):
-- If `language` parameter provided in request → Backend generates default system prompt
-- If `language` absent → Frontend provided custom system prompt (first message with role='system')
-- Function: `inject_system_prompt_if_needed(messages, language, prompt_generator)`
-- Frontend logic in `src/frontend/pages/HomePage.vue` determines when to use custom vs. default prompts
-
-**Architecture Benefits**:
-- **Single Source of Truth**: All system prompts (chat, agent, multiagent) in one file
-- **Consistent Naming**: All functions follow `generate_*_prompt()` pattern
-- **Easier Maintenance**: Prompt updates in one predictable location (`src/backend/prompts/system_prompts.py`)
-- **Better Separation**: Orchestration logic (`src/backend/agents/chat_agent.py`, `src/backend/agents/chat_multiagent.py`) separate from prompt content
-- **Reusability**: Prompt functions can be imported and reused across different modes
-
-**Important**: Never name local wrapper functions the same as imported library functions (e.g., don't name a local function `create_agent` when importing `from langchain.agents import create_agent`) to avoid infinite recursion.
-
-## Deployment
-
-### Word Add-in
-- `release/instant-use/manifest.xml` - Points to hosted version
-- `release/self-hosted/manifest.xml` - For local/Docker deployment
-- Docker image: `kuingsmile/word-gpt-plus`
-
-### Python Backend
-- **Development**: Run `python src/backend/main.py` on port 8000
-- **Production**: Deploy FastAPI app with uvicorn/gunicorn
-- **Docker**: Backend can be containerized separately or with frontend
-- **CORS**: Currently allows all origins (`allow_origins=["*"]`) - restrict in production
-- **Static Assets**: Backend serves frontend static files from `/dist` directory
-
-### Docker Data Persistence
-
-The Dockerfile sets `ENV DATA_DIR=/app/data`. The host volume **must** be mounted to `/app/data`:
-
-```
-docker run -d -p 3000:8000 -v "C:\your\local\path:/app/data" kauttoj/wordllms
-```
-
-Files persisted in `DATA_DIR`:
-- `conversations.db` — SQLite conversation history (name configurable via GUI)
-- `config.json` — last-used DB path
+Files inside the profile folder:
+- `conversations.db` — SQLite conversation history & GUI threads
+- `attachments/<conversation_id>/` — uploaded attachment files & `index.json`
+- `settings.json` — API keys, model/provider/agent/tool/multiagent settings (`0o600` on POSIX)
+- `prompts.json` — Quick Action slots, System Prompt presets, active system prompt ID
 - `mcp_servers.json` — MCP server configs
-- `model_costs.json` — optional, hand-edited per-model price overrides (see API Cost Display below)
-- `data_version.json` — schema version marker (written on every startup)
+- `model_costs.json` — optional, hand-edited per-model price overrides
+- `model_efforts.json` — optional, hand-edited per-model reasoning-effort overrides
+- `data_version.json` — schema version marker
 
-**Compatibility check** (`src/backend/main.py`):
-- `DATA_VERSION` integer constant — bump it manually when a breaking schema change makes old data unreadable
-- `_check_data_compatibility()` runs at startup before `ConversationStore` is initialized
-- If `data_version.json` is missing or matches: proceeds normally
-- If version mismatch: all `*.db` and `*.json` files are moved to `archive_<timestamp>/` and the app starts fresh
+Browser-only state (not persisted in the profile folder):
+- UI-only preferences (`chatMode`, panel sizes, `enableMarkdown`, `horizontalToolCalls`) in `localStorage`
+- Per-document active `threadId` in `Office.context.document.settings`
 
-**What does NOT require Docker persistence** (browser-side, survives container rebuilds naturally):
-- `localStorage` — API keys, model settings, all GUI preferences
-- `IndexedDB` (Dexie) — LangGraph checkpoints, thread display history (`src/frontend/api/checkpoints.ts`)
+**Compatibility check** (`src/backend/profile_store.py`):
+- Bump `DATA_VERSION` on breaking schema changes.
+- `ProfileStore._check_data_compatibility()` runs on startup and profile switch; on mismatch, `*.db`, `*.db-*`, `*.json`, and `attachments/` move to `archive_<timestamp>/` and the app starts fresh.
+
+### Deployment
+- **Word Add-in manifest**: `release/self-hosted/manifest.xml` (points to `http://localhost:3000`).
+- **Docker image**: `kauttoj/wordllms` (multi-stage build in `Dockerfile`; CI workflow in `.github/workflows/docker.yml`).
+- `Dockerfile` sets `ENV DATA_DIR=/app/data` and `ENV RUNNING_IN_DOCKER=1`. Mount host volume to `/app/data` and pass `WORDLLMS_HOST_PATH` for host path display (automated by `launch_docker.cmd` / `rebuild_docker.cmd`):
+  ```cmd
+  docker run -d --name wordllms -p 3000:8000 -v "C:\your\local\path:/app/data" -e "WORDLLMS_HOST_PATH=C:\your\local\path" kauttoj/wordllms
+  ```
+- **Static assets**: Backend serves built frontend from `/dist` with `Cache-Control: no-cache, no-store, must-revalidate`. CORS currently allows all origins (`allow_origins=["*"]`) — restrict in production.
 
 ## API Cost Display
 
-Each AI response shows its API cost as a small footer on the **last bubble** of the response
-(one logical response may render as several bubbles; only the final one carries the cost).
-
-**Backend** (`src/backend/pricing.py`): cost is computed with litellm's built-in
-`litellm.cost_per_token()` (token counts come from `usage_metadata`, available on the final
-streaming chunk because `langchain-litellm` sets `stream_options={"include_usage": True}`; a
-`litellm.token_counter` fallback marks the result `estimated`). The cost dict
-(`{amount, currency, model, provider, source, estimated}`) is attached to the SSE `done` event.
-`source` is `auto` (litellm price DB), `manual` (override), or `unknown` (no price → UI shows
-`-`, never `$0`). Multiagent sums per-call costs across experts/synthesizer/overseer via a
-shared `cost_acc` in `config["configurable"]` (and threaded into the out-of-graph parallel
-experts), aggregated by `pricing.aggregate_costs`. The agent path accumulates usage per session
-in `_session_usage` so the cost survives client-tool resume cycles. **All cost computation is
-wrapped in try/except** so a pricing failure can never break a working response — a deliberate,
-narrow exception to the fail-loud policy (like `litellm.drop_params`).
-
-**Price overrides** — `model_costs.json` in the profile folder (hand-edited, no GUI), keyed
-`"<provider>:<bare_model>"` (split on the first colon, so Ollama tags like `llama4:latest`
-survive), prices **per 1M tokens**:
-```jsonc
-{
-  "openai:gpt-5.4":       { "input_per_1m": 2.50, "output_per_1m": 10.0, "currency": "USD" },
-  "ollama:llama4:latest": { "input_per_1m": 0,    "output_per_1m": 0,    "currency": "USD" }
-}
-```
-`currency` is optional (default `USD`). Overrides are applied via litellm's
-`custom_cost_per_token` and read fresh per response (no restart needed).
-
-**Currency display** — two General settings: `costDisplayCurrency` (USD/EUR) and
-`costCurrencyRate` (EUR per 1 USD). litellm prices in USD; `formatCost` in `HomePage.vue`
-converts to the chosen currency. Token counts are computed only to derive the price — they are
-**not** shown. Cost persists with the conversation via `SerializedMessage.cost`.
+- **Chat / Agent**: Cost renders as a footer on the **last bubble** of a response, carried on the SSE `done` event (`{amount, currency, model, provider, source, estimated, effort}`). Agent mode accumulates usage across resume cycles in `_session_usage`.
+- **Multi-Agent**: Each LLM call is priced individually (`response_metadata["wordllms_cost"]`) and rides on that bubble's own `message` or `overseer_decision` SSE event (multi-agent `done` carries no cost). Same-bubble multi-call turns merge via `pricing.aggregate_costs()`, never across distinct bubbles.
+- **Computation** (`src/backend/pricing.py`): Uses `litellm.cost_per_token()` with `usage_metadata` token counts including `cache_read_input_tokens` and `cache_creation_input_tokens` (handling `langchain-litellm >=0.12.0`'s 5m/1h ephemeral split), falling back to `litellm.token_counter` (`estimated=True`). `source` is `auto` | `manual` | `unknown` (`unknown` displays `-`, never `$0`; unmapped cloud models returning `$0` are treated as `unknown`). All pricing logic is wrapped in `try/except` so pricing can never break a response.
+- **Price overrides**: `<profile>/model_costs.json` (hand-edited, read fresh per call), keyed `"<provider>:<bare_model>"` with per-1M-token rates:
+  ```jsonc
+  {
+    "openai:gpt-5.4":       { "input_per_1m": 2.50, "output_per_1m": 10.0, "currency": "USD" },
+    "ollama:llama4:latest": { "input_per_1m": 0,    "output_per_1m": 0,    "currency": "USD" }
+  }
+  ```
+- **Display**: General settings `costDisplayCurrency` (`USD`/`EUR`) and `costCurrencyRate` (EUR per 1 USD). Token counts are not shown; confirmed effort tier is appended (e.g. `0.014€ (high)`).
 
 ## Language
 
-- While the codebase has support for chinese, we can concentrate on English for app development, omitting special needs for chinese.
+- While the codebase includes Chinese locale files (`zh-cn.json`), development concentrates on English.

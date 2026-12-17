@@ -20,16 +20,33 @@ export interface ModelCapability {
   warnings: string[]
 }
 
+// Providers whose backend factory actually sends `reasoning_effort`
+// (mirrors `send_effort` in src/backend/providers/base.py).
+export const EFFORT_PLATFORMS: readonly string[] = ['openai', 'anthropic', 'azure', 'gemini', 'togetherai']
+
+// Full ordered tier ladder matching `EFFORT_LADDER` in src/backend/providers/effort.py.
+export const EFFORT_TIER_ORDER: readonly string[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
 // Conservative fallback ladder shown when the endpoint is unreachable or the
 // model is unrecognized — never a silent guess at the full ladder.
 export const CONSERVATIVE_EFFORTS = ['none', 'low', 'medium', 'high']
 
-const cache = new Map<string, ModelCapability>()
+// Unconfirmed (`inferred` / `fallback`) results may come from the brief window
+// before litellm finishes its async model_cost refresh at startup, so expire
+// them quickly instead of pinning a stale fallback for the whole session.
+const UNCONFIRMED_TTL_MS = 15_000
+
+interface CacheEntry {
+  capability: ModelCapability
+  expiresAt: number
+}
+
+const cache = new Map<string, CacheEntry>()
 
 export async function fetchEffortCapability(provider: string, model: string): Promise<ModelCapability> {
   const key = `${provider}:${model}`
   const cached = cache.get(key)
-  if (cached) return cached
+  if (cached && Date.now() < cached.expiresAt) return cached.capability
 
   const res = await fetch(
     `${getBackendUrl()}/api/model-capabilities?provider=${encodeURIComponent(provider)}&model=${encodeURIComponent(model)}`,
@@ -38,6 +55,10 @@ export async function fetchEffortCapability(provider: string, model: string): Pr
     throw new Error(`Failed to load model capabilities: ${res.status} ${await res.text()}`)
   }
   const capability: ModelCapability = await res.json()
-  cache.set(key, capability)
+  const isConfirmed = capability.source === 'litellm' || capability.source === 'override'
+  cache.set(key, {
+    capability,
+    expiresAt: isConfirmed ? Number.POSITIVE_INFINITY : Date.now() + UNCONFIRMED_TTL_MS,
+  })
   return capability
 }

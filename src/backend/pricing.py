@@ -71,6 +71,8 @@ def _price_one(
     litellm_model_id: str | None,
     input_tokens: int,
     output_tokens: int,
+    cache_read_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
 ) -> tuple[float | None, str, str]:
     """Price a single LLM call. Returns (amount, currency, source).
 
@@ -94,7 +96,17 @@ def _price_one(
         return None, "USD", "unknown"
 
     llm_provider = _LITELLM_PROVIDER.get(provider)
-    for model_arg, prov_arg in ((bare_model, llm_provider), (litellm_model_id, None)):
+    candidates: list[tuple[str | None, str | None]] = [
+        (bare_model, llm_provider),
+        (litellm_model_id, None),
+    ]
+    # For Azure deployments whose azure/<model> entry lags behind litellm's
+    # canonical OpenAI/Anthropic entry (e.g. brand-new azure/gpt-6.3-astra),
+    # fall back to the bare canonical model id.
+    if provider == "azure" and bare_model:
+        candidates.append((bare_model, None))
+
+    for model_arg, prov_arg in candidates:
         if not model_arg:
             continue
         try:
@@ -103,24 +115,81 @@ def _price_one(
                 custom_llm_provider=prov_arg,
                 prompt_tokens=input_tokens,
                 completion_tokens=output_tokens,
+                cache_read_input_tokens=cache_read_input_tokens or 0,
+                cache_creation_input_tokens=cache_creation_input_tokens or 0,
             )
+            # Some unmapped OpenAI/provider names (e.g. gpt-6.3-sol) match a
+            # zero-cost placeholder entry in litellm instead of raising
+            # ModelNotMappedError. Never report $0.00 for non-zero token usage
+            # on a cloud provider -- treat it as unknown ("-") instead.
+            if (pin + pout) == 0.0 and (input_tokens + output_tokens) > 0:
+                continue
             return pin + pout, "USD", "auto"
         except Exception:
             continue
     return None, "USD", "unknown"
 
 
-def usage_from_message(msg: Any) -> tuple[int | None, int | None]:
-    """Extract (input_tokens, output_tokens) from an AIMessage / chunk."""
+def _extract_cache_tokens_from_usage_metadata(um: dict[str, Any]) -> tuple[int, int]:
+    """Extract (cache_read, cache_creation) from LangChain UsageMetadata.
+
+    Handles langchain-litellm >=0.12.0's 5m/1h cache lifetime split, where
+    `input_token_details["cache_creation"]` is zeroed out and the counts move
+    into `ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens`.
+    """
+    details = um.get("input_token_details") or {}
+    if not isinstance(details, dict):
+        return 0, 0
+    cache_read = int(details.get("cache_read") or 0)
+    cache_creation = int(details.get("cache_creation") or 0)
+    ephemeral = int(details.get("ephemeral_5m_input_tokens") or 0) + int(
+        details.get("ephemeral_1h_input_tokens") or 0
+    )
+    if ephemeral and cache_creation == 0:
+        cache_creation = ephemeral
+    return cache_read, cache_creation
+
+
+def usage_details_from_message(msg: Any) -> dict[str, int | None]:
+    """Extract full token usage (including cache read/write) from an AIMessage/chunk."""
     um = getattr(msg, "usage_metadata", None)
-    if um:
-        return um.get("input_tokens"), um.get("output_tokens")
+    if isinstance(um, dict) and um:
+        cache_read, cache_creation = _extract_cache_tokens_from_usage_metadata(um)
+        return {
+            "input_tokens": um.get("input_tokens"),
+            "output_tokens": um.get("output_tokens"),
+            "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_creation,
+        }
     rm = getattr(msg, "response_metadata", None) or {}
     tu = rm.get("token_usage") or rm.get("usage") or {}
-    return (
-        tu.get("prompt_tokens") or tu.get("input_tokens"),
-        tu.get("completion_tokens") or tu.get("output_tokens"),
+    if not isinstance(tu, dict):
+        tu = {}
+    prompt_details = tu.get("prompt_tokens_details") or {}
+    if not isinstance(prompt_details, dict):
+        prompt_details = {}
+    cache_read = int(
+        tu.get("cache_read_input_tokens")
+        or prompt_details.get("cached_tokens")
+        or 0
     )
+    cache_creation = int(
+        tu.get("cache_creation_input_tokens")
+        or prompt_details.get("cache_creation_tokens")
+        or 0
+    )
+    return {
+        "input_tokens": tu.get("prompt_tokens") or tu.get("input_tokens"),
+        "output_tokens": tu.get("completion_tokens") or tu.get("output_tokens"),
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": cache_creation,
+    }
+
+
+def usage_from_message(msg: Any) -> tuple[int | None, int | None]:
+    """Extract (input_tokens, output_tokens) from an AIMessage / chunk."""
+    details = usage_details_from_message(msg)
+    return details["input_tokens"], details["output_tokens"]
 
 
 def compute_cost(
@@ -128,14 +197,17 @@ def compute_cost(
     *,
     input_tokens: int | None = None,
     output_tokens: int | None = None,
+    cache_read_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
     lc_messages: Sequence[BaseMessage] | None = None,
     output_text: str | None = None,
 ) -> dict[str, Any] | None:
     """Build the cost payload for an SSE 'done' event. Never raises.
 
-    Prefer real ``usage_metadata`` token counts; fall back to
-    ``litellm.token_counter`` over ``lc_messages``/``output_text`` (flagged
-    estimated=True). Returns None when no tokens can be determined.
+    Prefer real ``usage_metadata`` token counts (including prompt-cache read and
+    creation tokens); fall back to ``litellm.token_counter`` over
+    ``lc_messages``/``output_text`` (flagged estimated=True). Returns None when
+    no tokens can be determined.
     """
     try:
         provider = get_provider(model)
@@ -156,6 +228,8 @@ def compute_cost(
         amount, currency, source = _price_one(
             provider, bare_model, litellm_model_id,
             int(input_tokens or 0), int(output_tokens or 0),
+            cache_read_input_tokens=int(cache_read_input_tokens or 0),
+            cache_creation_input_tokens=int(cache_creation_input_tokens or 0),
         )
         return {
             "amount": None if amount is None else float(amount),

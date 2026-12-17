@@ -255,8 +255,8 @@ class ExpertOutput(BaseModel):
     """Structured output for collaborative experts."""
     model_config = ConfigDict(extra="forbid")
 
-    public_response: str = Field(description="Response to share with the user, other experts and Overseer.")
-    private_memory: str = Field(description="Analytical scratchpad: independent doubts, hypotheses, or alternative approaches to recall next round.")
+    public_response: str = Field(description="Response to share with the user, other experts, and Overseer.")
+    private_memory: str = Field(description="Brief personal notes to remember for the next discussion round (key points, open questions, or items to revisit).")
 
 class OverseerDecision(BaseModel):
     """Structured output for the overseer's decision."""
@@ -315,8 +315,14 @@ def _append_cost(model: BaseChatModel, response) -> dict | None:
     Falls back to pricing.unknown_cost(model) when usage can't be determined,
     so the caller always gets a non-None payload to attach to its bubble.
     """
-    in_tok, out_tok = pricing.usage_from_message(response)
-    return pricing.compute_cost(model, input_tokens=in_tok, output_tokens=out_tok) or pricing.unknown_cost(model)
+    usage = pricing.usage_details_from_message(response)
+    return pricing.compute_cost(
+        model,
+        input_tokens=usage["input_tokens"],
+        output_tokens=usage["output_tokens"],
+        cache_read_input_tokens=usage["cache_read_input_tokens"] or 0,
+        cache_creation_input_tokens=usage["cache_creation_input_tokens"] or 0,
+    ) or pricing.unknown_cost(model)
 
 
 def _record_cost(model: BaseChatModel, response) -> dict | None:
@@ -404,6 +410,15 @@ def _get_current_expert_tool_chain(messages: List[BaseMessage]) -> List[BaseMess
 #             result.append(msg)
 #     return result
 
+def _merge_human_content(left, right, separator: str):
+    """Safely concatenate two HumanMessage contents (str or multimodal block list)."""
+    if isinstance(left, str) and isinstance(right, str):
+        return left + separator + right
+    left_blocks = [{"type": "text", "text": left}] if isinstance(left, str) else list(left)
+    right_blocks = [{"type": "text", "text": right}] if isinstance(right, str) else list(right)
+    return left_blocks + [{"type": "text", "text": separator}] + right_blocks
+
+
 def _adapt_collab_history_for_expert(
     messages: List[BaseMessage],
     current_agent_name: str,
@@ -475,7 +490,7 @@ def _adapt_collab_history_for_expert(
     for msg in adapted:
         if merged and isinstance(merged[-1], HumanMessage) and isinstance(msg, HumanMessage):
             merged[-1] = HumanMessage(
-                content = merged[-1].content + separator + msg.content
+                content=_merge_human_content(merged[-1].content, msg.content, separator)
             )
         else:
             merged.append(msg)
@@ -875,7 +890,7 @@ def synthesizer_node(state: MultiAgentState, config):
     sep = "\n\n" + "─" * 6 + "\n\n"
     if conv_history and isinstance(conv_history[-1], HumanMessage):
         conv_history[-1] = HumanMessage(
-            content=conv_history[-1].content + sep + expert_text
+            content=_merge_human_content(conv_history[-1].content, expert_text, sep)
         )
     else:
         conv_history.append(HumanMessage(content=expert_text))
@@ -884,7 +899,7 @@ def synthesizer_node(state: MultiAgentState, config):
     if (cross_turn and conv_history
             and isinstance(cross_turn[-1], HumanMessage)
             and isinstance(conv_history[0], HumanMessage)):
-        merged = HumanMessage(content=cross_turn[-1].content + sep + conv_history[0].content)
+        merged = HumanMessage(content=_merge_human_content(cross_turn[-1].content, conv_history[0].content, sep))
         history = cross_turn[:-1] + [merged] + conv_history[1:]
     else:
         history = cross_turn + conv_history
@@ -968,7 +983,7 @@ def collab_expert_node(state: MultiAgentState, config):
         if (cross_turn_public and public_history
                 and isinstance(cross_turn_public[-1], HumanMessage)
                 and isinstance(public_history[0], HumanMessage)):
-            merged = HumanMessage(content=cross_turn_public[-1].content + sep + public_history[0].content)
+            merged = HumanMessage(content=_merge_human_content(cross_turn_public[-1].content, public_history[0].content, sep))
             history = cross_turn_public[:-1] + [merged] + public_history[1:]
         else:
             history = cross_turn_public + public_history
@@ -1038,9 +1053,9 @@ def collab_expert_node(state: MultiAgentState, config):
                 formatter_model_obj, ExpertOutput, include_raw=True
             )
             format_messages = [HumanMessage(content=(
-                f"Extract the public response and private memory from the text below.\n"
+                f"Extract the public response and private notes from the text below.\n"
                 f"- public_response: The expert's analysis and recommendations (visible to others)\n"
-                f"- private_memory: Analytical scratchpad — independent doubts, hypotheses, or alternative approaches (not shared)\n\n"
+                f"- private_memory: Brief personal notes to carry over to the next round (not shared)\n\n"
                 f"---\n\n"
                 f"{content_text}\n"
             ))]
@@ -1153,19 +1168,16 @@ def overseer_node(state: MultiAgentState, config):
     public_history = _get_collab_public_history(state["messages"])
     adapted_public = _adapt_collab_history_for_expert(public_history, "Overseer", convert_own=True)
     # Cross-turn history + public history only (no tool interactions)
-    if 0:
-        messages = [SystemMessage(content=system_prompt)] + cross_turn + adapted_public
+    sep = "\n\n" + "─" * 6 + "\n\n"
+    if (cross_turn and adapted_public
+            and isinstance(cross_turn[-1], HumanMessage)
+            and isinstance(adapted_public[0], HumanMessage)):
+        merged_boundary = HumanMessage(content=_merge_human_content(cross_turn[-1].content, adapted_public[0].content, sep))
+        history = cross_turn[:-1] + [merged_boundary] + adapted_public[1:]
+        print(f"[MultiAgent:Overseer] adapted cross-turn content")
     else:
-        sep = "\n\n" + "─" * 6 + "\n\n"
-        if (cross_turn and adapted_public
-                and isinstance(cross_turn[-1], HumanMessage)
-                and isinstance(adapted_public[0], HumanMessage)):
-            merged_boundary = HumanMessage(content=cross_turn[-1].content + sep + adapted_public[0].content)
-            history = cross_turn[:-1] + [merged_boundary] + adapted_public[1:]
-            print(f"[MultiAgent:Overseer] adapted cross-turn content")
-        else:
-            history = cross_turn + adapted_public
-        messages = [SystemMessage(content=system_prompt)] + history
+        history = cross_turn + adapted_public
+    messages = [SystemMessage(content=system_prompt)] + history
 
     print(f"[MultiAgent:Overseer]   Message history: {_format_message_counts(messages)}")
 
@@ -1228,19 +1240,16 @@ def final_answer_node(state: MultiAgentState, config):
     public_history = _get_collab_public_history(state["messages"])    
     adapted_public = _adapt_collab_history_for_expert(public_history, "Overseer", convert_own=True)    
     own_tool_chain = _get_current_expert_tool_chain(state["messages"])    
-    if 0:
-        messages = [SystemMessage(content=system_prompt)] + cross_turn + adapted_public + own_tool_chain
+    sep = "\n\n" + "─" * 6 + "\n\n"
+    if (cross_turn and adapted_public
+            and isinstance(cross_turn[-1], HumanMessage)
+            and isinstance(adapted_public[0], HumanMessage)):
+        merged_boundary = HumanMessage(content=_merge_human_content(cross_turn[-1].content, adapted_public[0].content, sep))
+        history = cross_turn[:-1] + [merged_boundary] + adapted_public[1:]
+        print(f"[MultiAgent:FinalAnswer]   Adapted cross-turn content")
     else:
-        sep = "\n\n" + "─" * 6 + "\n\n"
-        if (cross_turn and adapted_public
-                and isinstance(cross_turn[-1], HumanMessage)
-                and isinstance(adapted_public[0], HumanMessage)):
-            merged_boundary = HumanMessage(content=cross_turn[-1].content + sep + adapted_public[0].content)
-            history = cross_turn[:-1] + [merged_boundary] + adapted_public[1:]
-            print(f"[MultiAgent:FinalAnswer]   Adapted cross-turn content")
-        else:
-            history = cross_turn + adapted_public
-        messages = [SystemMessage(content=system_prompt)] + history + own_tool_chain
+        history = cross_turn + adapted_public
+    messages = [SystemMessage(content=system_prompt)] + history + own_tool_chain
     print(f"[MultiAgent:FinalAnswer]   Message history: {_format_message_counts(messages)}")
 
     # Trim to fit context window

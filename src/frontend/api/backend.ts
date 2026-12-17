@@ -816,7 +816,7 @@ export async function streamMultiAgentFromBackend(options: MultiAgentOptions): P
   const multiAgentBody: MultiAgentRequestBody = {
     messages: convertMessages(options.messages),
     mode: options.mode,
-    operating_mode: options.operatingMode ?? 'legacy',
+    operating_mode: options.operatingMode ?? 'combined',
     max_rounds: options.maxRounds,
     use_expert_memory: options.useExpertMemory ?? true,
     expert_full_history: options.expertFullHistory ?? false,

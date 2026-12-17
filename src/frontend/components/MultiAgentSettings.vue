@@ -203,7 +203,13 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import { CONSERVATIVE_EFFORTS, fetchEffortCapability, type ModelCapability } from '@/api/modelCapabilities'
+import {
+  CONSERVATIVE_EFFORTS,
+  EFFORT_PLATFORMS,
+  EFFORT_TIER_ORDER,
+  fetchEffortCapability,
+  type ModelCapability,
+} from '@/api/modelCapabilities'
 import type { MultiAgentConfig, supportedProviders } from '@/api/types'
 import {
   availableAPIs,
@@ -288,8 +294,6 @@ interface EffortRole {
   reasoningEffort?: string
 }
 
-const EFFORT_TIER_ORDER = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
-
 // Keyed `${provider}:${model}` rather than by role, so two roles on the same
 // model share one entry. `null` means the fetch failed; a missing entry just
 // means "not fetched yet", which shows the conservative ladder without a notice.
@@ -303,9 +307,10 @@ const effortOptions = (role: EffortRole): string[] => {
   return capability?.supported_efforts.length ? capability.supported_efforts : CONSERVATIVE_EFFORTS
 }
 
-// Hidden only when the model is confirmed to have no reasoning tiers at all
-// (e.g. gpt-4.1) — an unfetched or failed lookup still shows the control.
-const isEffortHidden = (role: EffortRole): boolean => capabilityFor(role)?.supported_efforts.length === 0
+// Hidden when the provider doesn't send reasoning_effort (groq/ollama/lmstudio)
+// or when the model is confirmed to have no reasoning tiers at all (e.g. gpt-4.1).
+const isEffortHidden = (role: EffortRole): boolean =>
+  !EFFORT_PLATFORMS.includes(role.provider) || capabilityFor(role)?.supported_efforts.length === 0
 
 const effortNotice = (role: EffortRole): string => {
   const capability = capabilityFor(role)
@@ -352,6 +357,10 @@ const coerceEffort = (role: EffortRole, capability: ModelCapability) => {
 // throw out of the watcher and break the rest of the settings sheet.
 const loadCapability = async (role: EffortRole) => {
   if (!role.model) return
+  if (!EFFORT_PLATFORMS.includes(role.provider)) {
+    if (role.reasoningEffort) role.reasoningEffort = ''
+    return
+  }
   const key = `${role.provider}:${role.model}`
   try {
     const capability = await fetchEffortCapability(role.provider, role.model)
