@@ -15,7 +15,7 @@ The active profile folder is tracked by a pointer file at
 
 Resolution order on startup:
   WORDLLMS_PROFILE_DIR env  →  DATA_DIR env (legacy)  →  pointer file
-  →  default ~/.wordllms/default
+  →  default ~/Documents/WordLLMs
 """
 from __future__ import annotations
 
@@ -79,11 +79,14 @@ def resolve_initial_profile_dir() -> Path:
     return DEFAULT_PROFILE_DIR
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
+def atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
+
+
+_atomic_write_json = atomic_write_json
 
 
 def _read_json_or_empty(path: Path) -> dict:
@@ -176,19 +179,7 @@ class ProfileStore:
             raise RuntimeError("active_streams counter underflow")
         self._active_streams -= 1
 
-    @property
-    def active_streams(self) -> int:
-        return self._active_streams
-
     # --- Settings / prompts ---
-
-    @property
-    def settings(self) -> dict:
-        return self._settings
-
-    @property
-    def prompts(self) -> dict:
-        return self._prompts
 
     def save_settings(self, payload: dict) -> None:
         self._settings = payload

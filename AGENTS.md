@@ -27,8 +27,6 @@ yarn lint:dpdm    # Check for circular dependencies
 ```bash
 # From project root (using repo virtualenv)
 .venv\Scripts\pip.exe install -r requirements.txt
-.venv\Scripts\python.exe src/backend/main.py          # Start backend on port 8000
-# or
 .venv\Scripts\uvicorn.exe src.backend.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
@@ -47,8 +45,7 @@ If a test makes **real** API calls, use the cheapest Haiku model and the minimum
 - **SQLite** + **profile-folder JSON files** (`profile_store.py`, `conversation_store.py`, `attachment_store.py`) for all persistent data
 
 ### Execution Model
-All LLM requests run on the Python FastAPI backend and stream to the frontend over Server-Sent Events (SSE).
-- **Browser Mode is deprecated**: `src/frontend/api/union.ts` is a thin shim that forwards everything to `src/frontend/api/backend.ts`. No client-side LangChain models or tools remain.
+All LLM requests run on the Python FastAPI backend (`src/frontend/api/backend.ts`) and stream to the frontend over Server-Sent Events (SSE). No client-side LangChain models or tools remain.
 - Backend URL defaults to same origin (`""`) in `src/frontend/api/config.ts` and can be overridden via `setBackendUrl('http://localhost:8000')` for separate dev servers.
 
 ### Key Directories
@@ -62,13 +59,13 @@ src/frontend/
 │   ├── profile.ts            # Profile bootstrap + localStorage write-through sync
 │   ├── toolManifest.ts       # GET /api/tools cache + strict parity check vs wordToolExecutors
 │   ├── toolNames.ts          # camelCase <-> snake_case mapping (MCP passthrough)
-│   ├── modelCapabilities.ts  # GET /api/model-capabilities cache for reasoning effort
-│   ├── union.ts              # Thin legacy shim forwarding to backend.ts
+│   ├── modelCapabilities.ts  # GET /api/model-capabilities cache + effort tier clamping
 │   ├── common.ts             # Word document insertion helpers
 │   └── types.ts              # Provider/agent/multiagent option interfaces
 ├── utils/
 │   ├── wordTools.ts          # Office.js executors for the 28 Word tools (wordToolExecutors)
 │   ├── wordFormatter.ts      # Markdown-to-Word formatting helpers
+│   ├── multiAgentConfig.ts   # Shared multi-agent config loader + defaults
 │   ├── generalTools.ts       # GeneralToolName union type (implementations live in backend)
 │   ├── documentSettings.ts   # Per-document active threadId in Office.context.document.settings
 │   ├── settingPreset.ts      # Declarative settings schema + defaults
@@ -104,11 +101,10 @@ src/backend/
 │   ├── llm_retry.py          # Sync/async timeout enforcement + tenacity / LangGraph RetryPolicy
 │   └── utils.py              # Content text extraction & stop-reason normalization
 ├── providers/
-│   ├── base.py               # Unified ChatLiteLLM factory (create_model) + WORDLLMS_USE_LEGACY=1 fallback
-│   ├── effort.py             # Reasoning-effort capability resolution + model_efforts.json overrides
-│   └── provider_*.py         # Legacy per-provider modules (openai, anthropic, azure, gemini, groq, togetherai, ollama, lmstudio)
+│   ├── base.py               # Unified ChatLiteLLM factory (create_model)
+│   └── effort.py             # Reasoning-effort capability resolution + model_efforts.json overrides
 └── tools/
-    ├── __init__.py           # Tool registry (SERVER_TOOLS, CLIENT_TOOLS, ALL_TOOLS, category splits)
+    ├── __init__.py           # Tool registry (SERVER_TOOLS, CLIENT_TOOLS, WRITE_WORD_TOOLS)
     ├── word_tools.py         # Single source of truth for all 28 client-side Word tool schemas
     ├── web.py                # web_search (Tavily API), fetch_url
     ├── calculator.py         # calculate_tool (safe math eval)
@@ -117,8 +113,8 @@ src/backend/
 
 ### AI Provider Integration
 
-- `src/backend/providers/base.py` routes all 8 providers (`openai`, `anthropic`, `azure`, `gemini`, `groq`, `togetherai`, `ollama`, `lmstudio`) through `_TaggedChatLiteLLM` (`langchain-litellm`) by default.
-- `litellm.drop_params = True` is enabled globally (a deliberate exception to fail-loud) so unsupported provider params are dropped cleanly; `WORDLLMS_USE_LEGACY=1` falls back to legacy per-provider LangChain classes.
+- `src/backend/providers/base.py` routes all 8 providers (`openai`, `anthropic`, `azure`, `gemini`, `groq`, `togetherai`, `ollama`, `lmstudio`) through `_TaggedChatLiteLLM` (`langchain-litellm`).
+- `litellm.drop_params = True` is enabled globally (a deliberate exception to fail-loud) so unsupported provider params are dropped cleanly.
 - Provider quirks handled in `providers/base.py`:
   - **Signature preservation**: `_TaggedChatLiteLLM._create_message_dicts()` re-attaches `provider_specific_fields` (Gemini 3/4 `thought_signature`) on assistant messages and tool calls, and `ConversationStore._serialize_message()` persists `additional_kwargs` (`provider_specific_fields`, `thinking_blocks`, `reasoning_items`, `reasoning_content`) across SQLite turns.
   - **Sampling param gating**: `temperature` is omitted when `supports_sampling_params` is `False` (Claude 4.7+/5.5/Fable), on active-reasoning OpenAI/Azure GPT-5/6/o-series models, and on Gemini 3+/4 at default `1.0`.
@@ -193,7 +189,7 @@ Implemented in `src/backend/conversation_store.py` (SQLite WAL-mode DB at `<prof
 - **Experts**: Current task's user query + peer discussion + own tool chain (or cross-turn public history when `expert_full_history=True`).
 
 **Key methods** (`ConversationStore`):
-`start_turn`, `add_user_message`, `add_public_response`, `add_consigliere_messages`, `get_history_for_consigliere`, `get_context_stats`, `rollback_turn`, `rollback_response`, `edit_user_message`, `truncate_from_turn`, `fork_conversation`, `save_thread`, `get_thread`, `list_threads`, `delete_thread`, `switch_database`.
+`start_turn`, `add_user_message`, `add_public_response`, `add_consigliere_messages`, `get_history_for_consigliere`, `get_context_stats`, `rollback_response`, `edit_user_message`, `truncate_from_turn`, `fork_conversation`, `save_thread`, `get_thread`, `list_threads`, `delete_thread`, `switch_database`.
 
 **Frontend sends only the new user message** (+ system message if custom prompt). All prior context comes from `ConversationStore`, keyed by `conversationId` (from `threadId`, persisted per Word document in `Office.context.document.settings` via `src/frontend/utils/documentSettings.ts`).
 
@@ -218,23 +214,22 @@ Attachment bytes are uploaded once via `POST /api/attachments` and stored server
 - Only deliberate exceptions: cost computation (`pricing.py`) and `litellm.drop_params = True`.
 
 **Streaming & Thinking Control**:
-- `ENABLE_STREAM` flag in `src/backend/agents/chat_agent.py` (line 33).
-- `ThinkingRouter` routes `<think>...</think>` blocks into `thinking` vs `text` SSE events (`filter_thinking`, default `true`; configurable for LM Studio via `lmstudioFilterThinking`).
-- `context.py` handles model-specific token counting, message trimming (reserving 20% for output, atomic tool-call segments), and deduplicating older `get_document_content` tool outputs.
+- `ThinkingRouter` routes `<think>...</think>` blocks into `thinking` vs `text` SSE events (`filter_thinking`, default `true`; configurable via `lmstudioFilterThinking`).
+- `context.py` handles model-specific token counting (with flat image estimates), message trimming (reserving 20% for output, atomic tool-call segments), and deduplicating older `get_document_content` tool outputs.
 
 ### Agent & Multi-Agent System
 
 **Single Agent** (`src/backend/agents/chat_agent.py`):
-- LangGraph `StateGraph` with `agent` → `tools` loop, `MemorySaver` checkpointer, and `LLM_RETRY_POLICY` (1 initial + 3 retries, including `TimeoutError`, failing fast on non-retryable litellm 4xx errors).
+- LangGraph `StateGraph` with `agent` → `server_tools` → `client_tools` loop, `MemorySaver` checkpointer, and `LLM_RETRY_POLICY` (1 initial + 3 retries, including `TimeoutError`, failing fast on non-retryable litellm 4xx errors).
 - `agent_node`: trims context, binds server + client tools via `bind_tools_compat()`, retries empty responses up to `MAX_EMPTY_RETRIES=2`.
-- `tool_node` (async): executes `write_todos` and server/MCP tools inline; calls `interrupt()` for client-side Word tools, resumed via `resume_agent()`.
+- `server_tools_node` (async): executes `write_todos` and server/MCP tools concurrently in a checkpointed step before `client_tools_node` calls `interrupt()` for client-side Word tools, resumed via `resume_agent()`.
 - Iteration limit: `recursion_limit` (default: `120`, GUI range `1–500` in Settings → General → "Agent Max Iterations").
 - Opt-in **TodoWrite** (`enable_todos=True`): binds `write_todos` and appends `WRITE_TODOS_SYSTEM_PROMPT`.
 
 **Multi-Agent** (`src/backend/agents/chat_multiagent.py`):
-- 2–4 experts + Overseer/Synthesizer (+ optional Formatter for legacy collaborative mode).
+- 2–4 experts + Overseer/Synthesizer.
 - **Parallel mode**: experts run concurrently via `ToolBroker` (batching client tool calls) or sequentially when `use_expert_parallelization=False`; Synthesizer aggregates and acts.
-- **Collaborative mode**: multi-round discussion (1–50 rounds, default 3) with per-expert private memory, Combined (tools + JSON schema) or Legacy (`<public>`/`<private>` XML tags + formatter fallback) operating mode, and Overseer evaluation + final action phase.
+- **Collaborative mode**: multi-round discussion (1–50 rounds, default 3) with per-expert private memory, combined tools + JSON schema output, and Overseer evaluation + final action phase.
 - Tool split derived in `main.py` from `CLIENT_TOOL_CATEGORY`: experts receive `read` + `select` + server/MCP tools; supervisors receive the full enabled tool list.
 
 **System Prompts** (`src/backend/prompts/system_prompts.py`):
@@ -292,7 +287,7 @@ Browser-only state (not persisted in the profile folder):
 ### Deployment
 - **Word Add-in manifest**: `release/self-hosted/manifest.xml` (points to `http://localhost:3000`).
 - **Docker image**: `kauttoj/wordllms` (multi-stage build in `Dockerfile`; CI workflow in `.github/workflows/docker.yml`).
-- `Dockerfile` sets `ENV DATA_DIR=/app/data` and `ENV RUNNING_IN_DOCKER=1`. Mount host volume to `/app/data` and pass `WORDLLMS_HOST_PATH` for host path display (automated by `launch_docker.cmd` / `rebuild_docker.cmd`):
+- `Dockerfile` sets `ENV DATA_DIR=/app/data` and `ENV RUNNING_IN_DOCKER=1`. Mount host volume to `/app/data` and pass `WORDLLMS_HOST_PATH` for host path display (automated by `launch_docker.cmd`, with `rebuild_docker.cmd` rebuilding the local image):
   ```cmd
   docker run -d --name wordllms -p 3000:8000 -v "C:\your\local\path:/app/data" -e "WORDLLMS_HOST_PATH=C:\your\local\path" kauttoj/wordllms
   ```

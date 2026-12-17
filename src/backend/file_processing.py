@@ -37,22 +37,26 @@ def _get_mime_type(filename: str) -> str:
     return mime or "application/octet-stream"
 
 
-def parse_file(filename: str, data_b64: str, char_limit: int = 0) -> tuple[str, dict | None]:
-    """Parse a base64-encoded file into markdown text via MarkItDown.
+def parse_file(filename: str, data_b64: str | None = None, *, raw_bytes: bytes | None = None) -> str:
+    """Parse a file (from raw bytes or base64) into untruncated markdown/plain text.
 
     Args:
         filename: Original filename with extension.
-        data_b64: Base64-encoded file content.
-        char_limit: Max characters in output. 0 means unlimited.
+        data_b64: Base64-encoded file content (used if raw_bytes is None).
+        raw_bytes: Already-decoded file bytes (avoids decoding base64 twice).
 
     Returns:
-        (text, truncation_info) where truncation_info is None or
-        {"filename": str, "original_chars": int, "truncated_chars": int}.
+        Parsed text content (untruncated; char_limit is applied at injection time).
 
     Raises:
         ValueError: On unsupported file types or parse failures.
     """
-    raw = base64.b64decode(data_b64)
+    if raw_bytes is not None:
+        raw = raw_bytes
+    elif data_b64 is not None:
+        raw = base64.b64decode(data_b64)
+    else:
+        raise ValueError(f"No file content provided for '{filename}'")
     ext = Path(filename).suffix.lower()
 
     if ext in IMAGE_EXTENSIONS:
@@ -78,16 +82,7 @@ def parse_file(filename: str, data_b64: str, char_limit: int = 0) -> tuple[str, 
             raise ValueError(f"Failed to parse '{filename}': {e}") from e
         text = result.text_content
 
-    truncation_info = None
-    if char_limit > 0 and len(text) > char_limit:
-        truncation_info = {
-            "filename": filename,
-            "original_chars": len(text),
-            "truncated_chars": char_limit,
-        }
-        text = text[:char_limit] + f"\n\n[Content truncated at {char_limit} characters]"
-
-    return text, truncation_info
+    return text
 
 
 def compose_user_content(

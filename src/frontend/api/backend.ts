@@ -105,7 +105,7 @@ function convertMessages(messages: any[]): BackendMessage[] {
   })
 }
 
-function buildCredentials(options: ProviderOptions | AgentOptions): BackendCredentials {
+function buildCredentials(options: ProviderOptions | AgentOptions | MultiAgentExpertConfig): BackendCredentials {
   const creds: BackendCredentials = {}
 
   if (options.provider === 'openai' && 'config' in options && options.config) {
@@ -142,7 +142,7 @@ function buildCredentials(options: ProviderOptions | AgentOptions): BackendCrede
   return creds
 }
 
-function getModelName(options: ProviderOptions | AgentOptions): string {
+function getModelName(options: ProviderOptions | AgentOptions | MultiAgentExpertConfig): string {
   if (options.provider === 'lmstudio') {
     if ('lmstudioModel' in options && options.lmstudioModel) return options.lmstudioModel
     return 'default'
@@ -155,10 +155,6 @@ function getModelName(options: ProviderOptions | AgentOptions): string {
   if ('togetheraiModel' in options && options.togetheraiModel) return options.togetheraiModel
   if ('azureDeploymentName' in options && options.azureDeploymentName) return options.azureDeploymentName
   throw new Error(`No model configured for provider "${options.provider}". Select a model in Settings.`)
-}
-
-function mapProvider(provider: string): string {
-  return provider
 }
 
 // ---------------------------------------------------------------------------
@@ -185,11 +181,9 @@ interface ParseSSEOptions {
   onText: (content: string, speaker?: string) => void
   onMessage?: (content: string, speaker?: string, round?: number, cost?: CostInfo) => void
   onToolCall?: (name: string, args: any, speaker?: string) => void
-  onToolResult?: (name: string, result: string, speaker?: string) => void
   onClientToolCall?: (sessionId: string, toolCalls: ClientToolCall[]) => void
   onError?: (error: string) => void
   onWarning?: (payload: WarningPayload) => void
-  onNewBlock?: (speaker?: string) => void
   onOverseerDecision?: (decision: string, cost?: CostInfo) => void
   onCost?: (cost: CostInfo) => void
   onTurn?: (turn: number) => void
@@ -231,12 +225,6 @@ async function parseSSEStream(response: Response, options: ParseSSEOptions): Pro
           try {
             const data = JSON.parse(currentData)
 
-            console.log('[Backend SSE]', {
-              event: currentEvent,
-              dataLength: currentData.length,
-              dataPreview: currentData.substring(0, 100),
-            })
-
             switch (currentEvent) {
               case 'thinking':
                 if (data.content) {
@@ -267,12 +255,6 @@ async function parseSSEStream(response: Response, options: ParseSSEOptions): Pro
                     inThinkingBlock = false
                   }
                   fullContent += data.content
-                  console.log('[Backend] Content update:', {
-                    contentLength: fullContent.length,
-                    contentPreview: fullContent.substring(0, 50),
-                    speaker: data.speaker,
-                  })
-                  console.log('[Backend] Calling onText with', fullContent.length, 'chars, speaker:', data.speaker)
                   options.onText(fullContent, data.speaker)
                 }
                 break
@@ -280,11 +262,6 @@ async function parseSSEStream(response: Response, options: ParseSSEOptions): Pro
                 fullContent = ''
                 if (options.onToolCall) {
                   options.onToolCall(data.name, data.args, data.speaker)
-                }
-                break
-              case 'tool_result':
-                if (options.onToolResult) {
-                  options.onToolResult(data.name, data.result, data.speaker)
                 }
                 break
               case 'client_tool_call':
@@ -302,13 +279,6 @@ async function parseSSEStream(response: Response, options: ParseSSEOptions): Pro
               case 'overseer_decision':
                 if (options.onOverseerDecision) {
                   options.onOverseerDecision(data.decision, data.cost)
-                }
-                break
-              case 'new_block':
-                fullContent = ''
-                inThinkingBlock = false
-                if (options.onNewBlock) {
-                  options.onNewBlock(data.speaker)
                 }
                 break
               case 'turn':
@@ -441,14 +411,14 @@ export async function streamChatFromBackend(options: ProviderOptions, language?:
 
   const body: ChatRequestBody = {
     messages: convertMessages(options.messages),
-    provider: mapProvider(options.provider),
+    provider: options.provider,
     model: getModelName(options),
     credentials: buildCredentials(options),
     temperature: options.temperature,
     reasoning_effort: options.reasoningEffort,
     max_context_tokens: options.maxContextTokens,
     llm_timeout: options.llmTimeout,
-    filter_thinking: 'lmstudioFilterThinking' in options ? (options.lmstudioFilterThinking ?? true) : false,
+    filter_thinking: options.lmstudioFilterThinking ?? true,
   }
 
   // Add language if provided (signals backend to generate default prompt)
@@ -536,6 +506,95 @@ async function executeClientTool(tc: ClientToolCall): Promise<string> {
   return String(result)
 }
 
+interface ToolLoopConfig {
+  initialUrl: string
+  initialBody: any
+  continueUrl: string
+  buildContinueBody: (sessionId: string, toolResults: { call_id: string; name: string; result: string }[]) => any
+  sseCallbacks: Omit<ParseSSEOptions, 'onClientToolCall' | 'onError' | 'onWarning' | 'abortSignal'>
+  onToolResult?: (name: string, result: string) => void
+  errorIssue: { value: any }
+  loading: { value: boolean }
+  abortSignal?: AbortSignal
+  logLabel: string
+}
+
+async function runToolLoop(cfg: ToolLoopConfig): Promise<void> {
+  let requestUrl = cfg.initialUrl
+  let requestBody = cfg.initialBody
+
+  try {
+    while (true) {
+      if (cfg.abortSignal?.aborted) break
+
+      console.log(`[Backend] Starting ${cfg.logLabel} request:`, { url: requestUrl })
+
+      const response = await fetch(requestUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+        signal: cfg.abortSignal,
+      })
+
+      if (!response.ok) {
+        const errorText = await response.text()
+        console.error('[Backend] HTTP Error:', response.status, errorText)
+        throw new Error(`Backend returned ${response.status}: ${errorText.substring(0, 200)}`)
+      }
+
+      let pendingClientCalls: ClientToolCall[] | null = null
+      let sessionId: string | null = null
+
+      await parseSSEStream(response, {
+        ...cfg.sseCallbacks,
+        onWarning: handleWarning,
+        onClientToolCall: (sid, toolCalls) => {
+          sessionId = sid
+          pendingClientCalls = toolCalls
+        },
+        onError: error => {
+          if (error.includes('recursion') || error.includes('RecursionError')) {
+            cfg.errorIssue.value = 'recursionLimitExceeded'
+          } else {
+            cfg.errorIssue.value = error
+          }
+        },
+        abortSignal: cfg.abortSignal,
+      })
+
+      if (!pendingClientCalls || !sessionId) break
+
+      console.log('[Backend] Executing', pendingClientCalls.length, 'client-side Word tool(s)')
+      const toolResults: { call_id: string; name: string; result: string }[] = []
+
+      for (const tc of pendingClientCalls) {
+        console.log('[Backend] Executing client tool:', tc.name, tc.args)
+        try {
+          const result = await executeClientTool(tc)
+          cfg.onToolResult?.(tc.name, result)
+          toolResults.push({ call_id: tc.call_id, name: tc.name, result })
+        } catch (err: any) {
+          const errMsg = formatOfficeError(err)
+          console.error('[Backend] Client tool error:', tc.name, err, 'debugInfo:', err?.debugInfo)
+          cfg.onToolResult?.(tc.name, errMsg)
+          toolResults.push({ call_id: tc.call_id, name: tc.name, result: errMsg })
+        }
+      }
+
+      requestUrl = cfg.continueUrl
+      requestBody = cfg.buildContinueBody(sessionId, toolResults)
+    }
+  } catch (error: any) {
+    if (error.name === 'AbortError' || cfg.abortSignal?.aborted) {
+      throw error
+    }
+    cfg.errorIssue.value = error.message || 'Network request failed'
+    console.error(`[Backend] ${cfg.logLabel} error:`, error)
+  } finally {
+    cfg.loading.value = false
+  }
+}
+
 export async function streamAgentFromBackend(options: AgentOptions, language?: string): Promise<void> {
   const backendUrl = getBackendUrl()
 
@@ -549,14 +608,14 @@ export async function streamAgentFromBackend(options: AgentOptions, language?: s
   // Build the initial agent request
   const agentBody: AgentRequestBody = {
     messages: convertMessages(options.messages),
-    provider: mapProvider(options.provider),
+    provider: options.provider,
     model: getModelName(options),
     credentials: buildCredentials(options),
     temperature: options.temperature,
     reasoning_effort: options.reasoningEffort,
     max_context_tokens: options.maxContextTokens,
     llm_timeout: options.llmTimeout,
-    filter_thinking: options.lmstudioFilterThinking ?? false,
+    filter_thinking: options.lmstudioFilterThinking ?? true,
     tools: toolNames,
     thread_id: options.threadId,
     conversation_id: options.conversationId,
@@ -581,123 +640,37 @@ export async function streamAgentFromBackend(options: AgentOptions, language?: s
   }
 
   // RPC loop: stream → if client_tool_call → execute Office.js → continue → repeat
-  let requestUrl = `${backendUrl}/api/agent`
-  let requestBody: AgentRequestBody | AgentContinueRequestBody = agentBody
-
-  try {
-    while (true) {
-      if (options.abortSignal?.aborted) break
-
-      console.log('[Backend] Starting agent request:', {
-        url: requestUrl,
-        provider: agentBody.provider,
-        model: agentBody.model,
-      })
-
-      const response = await fetch(requestUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody),
-        signal: options.abortSignal,
-      })
-
-      if (!response.ok) {
-        const errorText = await response.text()
-        console.error('[Backend] HTTP Error:', response.status, errorText)
-        throw new Error(`Backend returned ${response.status}: ${errorText.substring(0, 200)}`)
-      }
-
-      // Parse SSE stream, collecting any client tool calls
-      let pendingClientCalls: ClientToolCall[] | null = null
-      let sessionId: string | null = null
-
-      await parseSSEStream(response, {
-        onText: options.onStream,
-        onToolCall: options.onToolCall,
-        onToolResult: options.onToolResult,
-        onNewBlock: options.onNewBlock,
-        onWarning: handleWarning,
-        onClientToolCall: (sid, toolCalls) => {
-          sessionId = sid
-          pendingClientCalls = toolCalls
-        },
-        onError: error => {
-          if (error.includes('recursion') || error.includes('RecursionError')) {
-            options.errorIssue.value = 'recursionLimitExceeded'
-          } else {
-            options.errorIssue.value = error
-          }
-        },
-        onCost: options.onCost,
-        onTurn: options.onTurn,
-        abortSignal: options.abortSignal,
-      })
-
-      // If no client tool calls are pending, the agent is done
-      if (!pendingClientCalls || !sessionId) break
-
-      // Execute each pending client tool via Office.js
-      console.log('[Backend] Executing', pendingClientCalls.length, 'client-side Word tool(s)')
-      const toolResults: { call_id: string; name: string; result: string }[] = []
-
-      for (const tc of pendingClientCalls) {
-        console.log('[Backend] Executing client tool:', tc.name, tc.args)
-        try {
-          const result = await executeClientTool(tc)
-          if (options.onToolResult) {
-            options.onToolResult(tc.name, result)
-          }
-          toolResults.push({ call_id: tc.call_id, name: tc.name, result })
-        } catch (err: any) {
-          const errMsg = formatOfficeError(err)
-          console.error('[Backend] Client tool error:', tc.name, err, 'debugInfo:', err?.debugInfo)
-          if (options.onToolResult) {
-            options.onToolResult(tc.name, errMsg)
-          }
-          toolResults.push({ call_id: tc.call_id, name: tc.name, result: errMsg })
-        }
-      }
-
-      // Continue the agent loop with tool results
-      requestUrl = `${backendUrl}/api/agent/continue`
-      requestBody = {
-        session_id: sessionId,
-        tool_results: toolResults,
-        provider: agentBody.provider,
-        model: agentBody.model,
-        credentials: agentBody.credentials,
-        temperature: agentBody.temperature,
-        reasoning_effort: agentBody.reasoning_effort,
-        max_context_tokens: agentBody.max_context_tokens,
-        llm_timeout: agentBody.llm_timeout,
-        filter_thinking: agentBody.filter_thinking,
-        recursion_limit: agentBody.recursion_limit,
-        enable_todos: agentBody.enable_todos,
-        tavily_api_key: agentBody.tavily_api_key,
-        tools: agentBody.tools,
-      }
-    }
-  } catch (error: any) {
-    if (error.name === 'AbortError' || options.abortSignal?.aborted) {
-      throw error
-    }
-    options.errorIssue.value = error.message || 'Network request failed'
-    console.error('[Backend] Agent error:', error)
-  } finally {
-    options.loading.value = false
-  }
-}
-
-export async function checkBackendHealth(): Promise<boolean> {
-  try {
-    const response = await fetch(`${getBackendUrl()}/api/health`, {
-      method: 'GET',
-      signal: AbortSignal.timeout(5000),
-    })
-    return response.ok
-  } catch {
-    return false
-  }
+  await runToolLoop({
+    initialUrl: `${backendUrl}/api/agent`,
+    initialBody: agentBody,
+    continueUrl: `${backendUrl}/api/agent/continue`,
+    buildContinueBody: (sessionId, toolResults): AgentContinueRequestBody => ({
+      session_id: sessionId,
+      tool_results: toolResults,
+      provider: agentBody.provider,
+      model: agentBody.model,
+      credentials: agentBody.credentials,
+      temperature: agentBody.temperature,
+      reasoning_effort: agentBody.reasoning_effort,
+      max_context_tokens: agentBody.max_context_tokens,
+      llm_timeout: agentBody.llm_timeout,
+      filter_thinking: agentBody.filter_thinking,
+      recursion_limit: agentBody.recursion_limit,
+      enable_todos: agentBody.enable_todos,
+      tavily_api_key: agentBody.tavily_api_key,
+      tools: agentBody.tools,
+    }),
+    sseCallbacks: {
+      onText: options.onStream,
+      onToolCall: options.onToolCall,
+      onCost: options.onCost,
+      onTurn: options.onTurn,
+    },
+    errorIssue: options.errorIssue,
+    loading: options.loading,
+    abortSignal: options.abortSignal,
+    logLabel: 'agent',
+  })
 }
 
 export async function fetchContextStats(conversationId: string): Promise<{ chars: number; tokens: number }> {
@@ -711,59 +684,10 @@ export async function fetchContextStats(conversationId: string): Promise<{ chars
 // ---------------------------------------------------------------------------
 
 function buildExpertConfig(expert: MultiAgentExpertConfig): any {
-  const creds: BackendCredentials = {}
-
-  if (expert.provider === 'openai' && expert.config) {
-    creds.api_key = expert.config.apiKey
-    if (expert.config.baseURL) {
-      creds.base_url = expert.config.baseURL
-    }
-  } else if (expert.provider === 'azure') {
-    creds.api_key = expert.azureAPIKey
-    creds.endpoint = expert.azureAPIEndpoint
-    creds.api_version = expert.azureAPIVersion
-    creds.deployment_name = expert.azureDeploymentName
-  } else if (expert.provider === 'gemini') {
-    creds.api_key = expert.geminiAPIKey
-  } else if (expert.provider === 'groq') {
-    creds.api_key = expert.groqAPIKey
-  } else if (expert.provider === 'ollama') {
-    creds.base_url = expert.ollamaEndpoint
-  } else if (expert.provider === 'lmstudio') {
-    creds.base_url = expert.lmstudioEndpoint
-  } else if (expert.provider === 'anthropic') {
-    creds.api_key = expert.anthropicAPIKey
-  } else if (expert.provider === 'togetherai') {
-    creds.api_key = expert.togetheraiAPIKey
-  }
-
-  let model: string | undefined
-  if (expert.provider === 'lmstudio') {
-    model = expert.lmstudioModel || 'default'
-  } else if (expert.model) {
-    model = expert.model
-  } else if (expert.ollamaModel) {
-    model = expert.ollamaModel
-  } else if (expert.groqModel) {
-    model = expert.groqModel
-  } else if (expert.geminiModel) {
-    model = expert.geminiModel
-  } else if (expert.azureDeploymentName) {
-    model = expert.azureDeploymentName
-  } else if (expert.anthropicModel) {
-    model = expert.anthropicModel
-  } else if (expert.togetheraiModel) {
-    model = expert.togetheraiModel
-  }
-
-  if (!model) {
-    throw new Error(`No model configured for provider "${expert.provider}". Select a model in Settings.`)
-  }
-
   return {
-    provider: mapProvider(expert.provider),
-    model,
-    credentials: creds,
+    provider: expert.provider,
+    model: getModelName(expert),
+    credentials: buildCredentials(expert),
     temperature: expert.temperature,
     reasoning_effort: expert.reasoningEffort,
     max_context_tokens: expert.maxContextTokens,
@@ -773,20 +697,16 @@ function buildExpertConfig(expert: MultiAgentExpertConfig): any {
 interface MultiAgentRequestBody {
   messages: BackendMessage[]
   mode: 'parallel' | 'collaborative'
-  operating_mode?: 'combined' | 'legacy'
   max_rounds: number
-  use_expert_memory: boolean
   expert_full_history?: boolean
   use_expert_parallelization?: boolean
   conversation_id?: string
   experts: any[]
   overseer: any
   synthesizer?: any
-  formatter?: any
   tools: string[]
   recursion_limit: number
   llm_timeout: number
-  filter_thinking: boolean
   language?: string
   additional_system_prompt?: string
   attachments?: FileAttachment[]
@@ -806,7 +726,6 @@ export async function streamMultiAgentFromBackend(options: MultiAgentOptions): P
   const expertConfigs = options.experts.map(buildExpertConfig)
   const overseerConfig = buildExpertConfig(options.overseer)
   const synthesizerConfig = options.synthesizer ? buildExpertConfig(options.synthesizer) : null
-  const formatterConfig = options.formatter ? buildExpertConfig(options.formatter) : undefined
 
   // Map frontend camelCase tool names to backend snake_case; MCP names are
   // already in backend format and are concatenated unmapped.
@@ -816,19 +735,15 @@ export async function streamMultiAgentFromBackend(options: MultiAgentOptions): P
   const multiAgentBody: MultiAgentRequestBody = {
     messages: convertMessages(options.messages),
     mode: options.mode,
-    operating_mode: options.operatingMode ?? 'combined',
     max_rounds: options.maxRounds,
-    use_expert_memory: options.useExpertMemory ?? true,
     expert_full_history: options.expertFullHistory ?? false,
     use_expert_parallelization: options.useExpertParallelization ?? true,
     experts: expertConfigs,
     overseer: overseerConfig,
     synthesizer: synthesizerConfig,
-    formatter: formatterConfig,
     tools,
     recursion_limit: options.recursionLimit,
     llm_timeout: options.llmTimeout,
-    filter_thinking: false, // Can be enhanced to support per-expert thinking filtering
     language: options.language,
     conversation_id: options.conversationId,
     tavily_api_key: localStorage.getItem('tavilyApiKey') || undefined,
@@ -845,114 +760,37 @@ export async function streamMultiAgentFromBackend(options: MultiAgentOptions): P
   }
 
   // RPC loop: stream → if client_tool_call → execute Office.js → continue → repeat
-  let requestUrl = `${backendUrl}/api/multiagent`
-  let requestBody: MultiAgentRequestBody | MultiAgentContinueRequestBody = multiAgentBody
-
-  try {
-    while (true) {
-      if (options.abortSignal?.aborted) break
-
-      console.log('[Backend] Starting multiagent request:', {
-        url: requestUrl,
-        mode: multiAgentBody.mode,
-        expertCount: expertConfigs.length,
-      })
-
-      const response = await fetch(requestUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody),
-        signal: options.abortSignal,
-      })
-
-      if (!response.ok) {
-        const errorText = await response.text()
-        console.error('[Backend] HTTP Error:', response.status, errorText)
-        throw new Error(`Backend returned ${response.status}: ${errorText.substring(0, 200)}`)
-      }
-
-      // Parse SSE stream, collecting any client tool calls
-      let pendingClientCalls: ClientToolCall[] | null = null
-      let sessionId: string | null = null
-
-      await parseSSEStream(response, {
-        onText: (fullContent: string, speaker?: string) => {
-          console.error('[MultiAgent] Unexpected text event received - multiagent should only emit message events')
-          options.onStream(fullContent, speaker)
-        },
-        onMessage: (content: string, speaker?: string, round?: number, cost?: CostInfo) => {
-          options.onMessage?.(content, speaker, round, cost)
-        },
-        onWarning: handleWarning,
-        onToolCall: (name: string, args: any, speaker?: string) => {
-          if (options.onToolCall) options.onToolCall(name, args, speaker)
-        },
-        onToolResult: (name: string, result: string, speaker?: string) => {
-          if (options.onToolResult) options.onToolResult(name, result, speaker)
-        },
-        onClientToolCall: (sid, toolCalls) => {
-          sessionId = sid
-          pendingClientCalls = toolCalls
-        },
-        onOverseerDecision: (decision: string, cost?: CostInfo) => {
-          options.onOverseerDecision?.(decision, cost)
-        },
-        onError: error => {
-          if (error.includes('recursion') || error.includes('RecursionError')) {
-            options.errorIssue.value = 'recursionLimitExceeded'
-          } else {
-            options.errorIssue.value = error
-          }
-        },
-        // Multiagent's "done" event no longer carries a summed cost — every
-        // expert/overseer/synthesizer bubble now prices itself via onMessage/
-        // onOverseerDecision above. This guard just no-ops when cost is absent.
-        onCost: options.onCost,
-        onTurn: options.onTurn,
-        abortSignal: options.abortSignal,
-      })
-
-      // If no client tool calls are pending, the multiagent is done
-      if (!pendingClientCalls || !sessionId) break
-
-      // Execute each pending client tool via Office.js
-      console.log('[Backend] Executing', pendingClientCalls.length, 'client-side Word tool(s)')
-      const toolResults: { call_id: string; name: string; result: string }[] = []
-
-      for (const tc of pendingClientCalls) {
-        console.log('[Backend] Executing client tool:', tc.name, tc.args)
-        try {
-          const result = await executeClientTool(tc)
-          if (options.onToolResult) {
-            options.onToolResult(tc.name, result)
-          }
-          toolResults.push({ call_id: tc.call_id, name: tc.name, result })
-        } catch (err: any) {
-          const errMsg = formatOfficeError(err)
-          console.error('[Backend] Client tool error:', tc.name, err, 'debugInfo:', err?.debugInfo)
-          if (options.onToolResult) {
-            options.onToolResult(tc.name, errMsg)
-          }
-          toolResults.push({ call_id: tc.call_id, name: tc.name, result: errMsg })
-        }
-      }
-
-      // Continue the multiagent loop with tool results
-      requestUrl = `${backendUrl}/api/multiagent/continue`
-      requestBody = {
-        session_id: sessionId,
-        tool_results: toolResults,
-      }
-    }
-  } catch (error: any) {
-    if (error.name === 'AbortError' || options.abortSignal?.aborted) {
-      throw error
-    }
-    options.errorIssue.value = error.message || 'Network request failed'
-    console.error('[Backend] MultiAgent error:', error)
-  } finally {
-    options.loading.value = false
-  }
+  await runToolLoop({
+    initialUrl: `${backendUrl}/api/multiagent`,
+    initialBody: multiAgentBody,
+    continueUrl: `${backendUrl}/api/multiagent/continue`,
+    buildContinueBody: (sessionId, toolResults): MultiAgentContinueRequestBody => ({
+      session_id: sessionId,
+      tool_results: toolResults,
+    }),
+    sseCallbacks: {
+      onText: (fullContent: string, speaker?: string) => {
+        console.error('[MultiAgent] Unexpected text event received - multiagent should only emit message events')
+        options.onStream(fullContent, speaker)
+      },
+      onMessage: (content: string, speaker?: string, round?: number, cost?: CostInfo) => {
+        options.onMessage?.(content, speaker, round, cost)
+      },
+      onToolCall: (name: string, args: any, speaker?: string) => {
+        options.onToolCall?.(name, args, speaker)
+      },
+      onOverseerDecision: (decision: string, cost?: CostInfo) => {
+        options.onOverseerDecision?.(decision, cost)
+      },
+      onCost: options.onCost,
+      onTurn: options.onTurn,
+    },
+    onToolResult: options.onToolResult,
+    errorIssue: options.errorIssue,
+    loading: options.loading,
+    abortSignal: options.abortSignal,
+    logLabel: 'multiagent',
+  })
 }
 
 // ---------------------------------------------------------------------------

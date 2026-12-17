@@ -60,10 +60,9 @@ const PROFILE_SETTING_KEYS = new Set<string>([
   // TogetherAI
   'togetheraiAPIKey', 'togetheraiReasoningEffort', 'togetheraiTemperature', 'togetheraiMaxContextTokens',
   'togetheraiModel', 'togetheraiCustomModel', 'togetheraiCustomModels',
-  // Tool prefs + MCP + multiagent + proxy
+  // Tool prefs + MCP + multiagent
   'enabledWordTools', 'enabledGeneralTools', 'enabledMcpTools', 'knownMcpTools',
   'multiAgentConfig',
-  'enableProxy', 'proxy',
 ])
 
 // Keys stored as JSON-encoded strings in localStorage (arrays / objects).
@@ -88,9 +87,7 @@ const PROMPT_KEYS = new Set<string>([
 export const profilePath = ref<string>('')
 export const profileHostPath = ref<string>('') // Host-side path when running in Docker
 export const profileBrowseRoot = ref<string>('') // Container-side mount root, when restricted
-export const profileLoaded = ref(false)
 export const activeStreams = ref(0)
-export const profileError = ref<string>('')
 
 /** Translate a container-side path into the host-side equivalent for display. */
 export function toHostPath(containerPath: string): string {
@@ -276,5 +273,4 @@ export async function bootstrapProfile(): Promise<void> {
   const snapshot = await fetchProfile()
   hydrateFromSnapshot(snapshot)
   patchLocalStorage()
-  profileLoaded.value = true
 }

@@ -24,6 +24,7 @@ http/https, and every address the host resolves to must be a public one.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import ipaddress
@@ -137,7 +138,7 @@ def _transcode_to_png(payload: bytes, source_type: str) -> bytes:
 
 async def fetch_image(url: str) -> FetchedImage:
     """Fetch `url` and return it base64-encoded in a format Word can render."""
-    assert_public_url(url)
+    await asyncio.to_thread(assert_public_url, url)
 
     try:
         async with httpx.AsyncClient(
@@ -172,7 +173,7 @@ async def fetch_image(url: str) -> FetchedImage:
     converted = False
     content_type = source_type
     if source_type not in WORD_NATIVE_TYPES:
-        payload = _transcode_to_png(payload, source_type or "an unknown format")
+        payload = await asyncio.to_thread(_transcode_to_png, payload, source_type or "an unknown format")
         content_type = "image/png"
         converted = True
         logger.info("[image-proxy] converted %s -> image/png for %s", source_type or "unknown", url)

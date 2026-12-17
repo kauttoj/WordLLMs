@@ -45,18 +45,20 @@ CONSERVATIVE: tuple[str, ...] = ("none", "low", "medium", "high")
 # litellm has no reasoning metadata for a together_ai model.
 _TOGETHER_PROVIDERS = frozenset({"together_ai", "togetherai"})
 
-# WordLLMs provider -> litellm custom_llm_provider prefix, for the read-only
-# capabilities endpoint which has no credentials and must guess a plausible
-# litellm model id from the bare model name alone. `resolve_effort` (called
-# from the real model factory in base.py) is instead given the exact litellm
-# model id already built there -- this guess only feeds `supported_ladder`.
-_PROVIDER_LITELLM_PREFIX = {
+# WordLLMs provider -> litellm custom_llm_provider prefix (shared with pricing.py).
+LITELLM_PROVIDER_PREFIX = {
     "openai": "openai",
+    "azure": "azure",
     "gemini": "gemini",
     "groq": "groq",
     "anthropic": "anthropic",
     "togetherai": "together_ai",
 }
+# Local providers have no API cost and receive a 10x LLM timeout multiplier.
+LOCAL_PROVIDERS = frozenset({"ollama", "lmstudio"})
+
+# Read-only capabilities endpoint guess (excludes azure, which has 3-way dispatch).
+_PROVIDER_LITELLM_PREFIX = {k: v for k, v in LITELLM_PROVIDER_PREFIX.items() if k != "azure"}
 
 
 @dataclass(frozen=True)
@@ -68,7 +70,6 @@ class ResolvedEffort:
     force_param: bool       # push past litellm's drop_params via allowed_openai_params
     base_model: str | None  # resolved alias/inference target, if any
     source: str             # override | litellm | inferred | fallback
-    reason: str
 
 
 _MODEL_EFFORTS_PATH: Path | None = None
@@ -497,21 +498,17 @@ def resolve_effort(
     a stale/garbage `requested` value (e.g. leftover localStorage) is treated
     as "medium" rather than propagated.
     """
-    ladder, source, base_model, warnings, force_param, _override_default = _resolve_capability(
+    ladder, source, base_model, _warnings, force_param, _override_default = _resolve_capability(
         provider, litellm_model_id, bare_model
     )
 
-    reason_bits = list(warnings)
     stale = requested not in EFFORT_LADDER
     working = "medium" if stale else requested
-    if stale:
-        reason_bits.append(f"requested tier '{requested}' is not a recognized effort value; substituted 'medium'")
 
     if not ladder:
         result = ResolvedEffort(
             requested=requested, effective=None, status="unsupported", force_param=False,
             base_model=base_model, source=source,
-            reason="; ".join(reason_bits) or "model has no reasoning-effort tiers",
         )
         _log_resolution(provider, bare_model, base_model, source, requested, None, "unsupported")
         return result
@@ -527,7 +524,7 @@ def resolve_effort(
     status = "applied" if (not stale and effective == working) else "clamped"
     result = ResolvedEffort(
         requested=requested, effective=effective, status=status, force_param=force_param,
-        base_model=base_model, source=source, reason="; ".join(reason_bits) or "resolved",
+        base_model=base_model, source=source,
     )
     _log_resolution(provider, bare_model, base_model, source, requested, effective, status)
     return result

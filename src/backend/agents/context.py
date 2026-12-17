@@ -1,14 +1,82 @@
 """Context window management: model-specific token counting and message trimming."""
 
 import json
-from typing import Sequence
+from typing import Any, Sequence
 from litellm import token_counter
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, AIMessage, ToolMessage
 
 
+# Approximate tokens per image — most providers charge 800-1600 tokens per image.
+IMAGE_TOKENS_ESTIMATE = 1200
+
+
+def count_image_parts(msg: BaseMessage) -> int:
+    """Count image_url parts in multimodal message content."""
+    if not isinstance(msg.content, list):
+        return 0
+    return sum(1 for p in msg.content if isinstance(p, dict) and p.get("type") == "image_url")
+
+
+def count_msg_chars(msg: BaseMessage) -> int:
+    """Count text characters in a message's content (images excluded)."""
+    c = msg.content
+    if isinstance(c, str):
+        return len(c)
+    if isinstance(c, list):
+        return sum(len(p.get("text", "")) for p in c if isinstance(p, dict))
+    return 0
+
+
+def _text_content_without_images(content: Any) -> str:
+    """Extract countable text from message content, omitting base64 image payloads."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for p in content:
+            if isinstance(p, dict):
+                if p.get("type") == "image_url":
+                    continue
+                if isinstance(p.get("text"), str):
+                    parts.append(p["text"])
+                elif isinstance(p.get("thinking"), str):
+                    parts.append(p["thinking"])
+            elif isinstance(p, str):
+                parts.append(p)
+        return "\n".join(parts)
+    return str(content)
+
+
+def message_to_litellm(msg: BaseMessage) -> dict[str, Any]:
+    """Convert a single LangChain message to litellm dict format for token counting.
+
+    Image blocks are omitted from the dict so litellm does not count base64
+    strings as text or decode images repeatedly; callers add
+    ``count_image_parts(msg) * IMAGE_TOKENS_ESTIMATE``.
+    """
+    role_map = {"human": "user", "ai": "assistant", "system": "system", "tool": "tool"}
+    role = role_map.get(msg.type, "user")
+    entry: dict[str, Any] = {"role": role, "content": _text_content_without_images(msg.content)}
+    if isinstance(msg, AIMessage) and msg.tool_calls:
+        entry["tool_calls"] = [
+            {
+                "id": tc.get("id", ""),
+                "type": "function",
+                "function": {"name": tc["name"], "arguments": json.dumps(tc.get("args", {}))},
+            }
+            for tc in msg.tool_calls
+        ]
+    if isinstance(msg, ToolMessage):
+        entry["tool_call_id"] = getattr(msg, "tool_call_id", "")
+    return entry
+
+
 def count_tokens(model_name: str, messages: Sequence[BaseMessage]) -> int:
-    """Count tokens using litellm's model-specific tokenizer."""
-    return token_counter(model=model_name, messages=_to_litellm_messages(messages))
+    """Count tokens using litellm's model-specific tokenizer plus flat image estimates."""
+    if not messages:
+        return 0
+    image_tokens = sum(count_image_parts(m) for m in messages) * IMAGE_TOKENS_ESTIMATE
+    return token_counter(model=model_name, messages=_to_litellm_messages(messages)) + image_tokens
 
 
 _DEPRECATED_DOC_CONTENT = "[content deprecated, see the updated content or re-read]"
@@ -84,11 +152,14 @@ def trim_to_fit(
 
     # Group middle into segments (tool-call pairs stay together)
     segments = _group_tool_segments(middle)
+    seg_tokens = [count_tokens(model_name, seg) for seg in segments]
+    estimated_total = protected_tokens + sum(seg_tokens)
 
-    # Remove oldest segments until it fits
+    # Remove oldest segments until estimated total fits (O(N) instead of O(N^2))
     removed_count = 0
-    while segments and count_tokens(model_name, head + _flatten(segments) + tail) > budget:
+    while segments and estimated_total > budget:
         segments.pop(0)
+        estimated_total -= seg_tokens.pop(0)
         removed_count += 1
 
     # Ensure conversation after optional SystemMessage starts with a HumanMessage.
@@ -96,10 +167,21 @@ def trim_to_fit(
     # starting with an assistant or orphaned tool message after trimming.
     while segments and not isinstance(segments[0][0], HumanMessage):
         segments.pop(0)
+        seg_tokens.pop(0)
         removed_count += 1
 
     result = head + _flatten(segments) + tail
     trimmed_tokens = count_tokens(model_name, result)
+    # Guard against minor per-message tokenizer overhead pushing the final stack just over budget
+    while segments and trimmed_tokens > budget:
+        segments.pop(0)
+        removed_count += 1
+        while segments and not isinstance(segments[0][0], HumanMessage):
+            segments.pop(0)
+            removed_count += 1
+        result = head + _flatten(segments) + tail
+        trimmed_tokens = count_tokens(model_name, result)
+
     print(
         f"[context] Trimmed {len(messages) - len(result)} message(s) "
         f"({removed_count} segment(s)): "
@@ -111,22 +193,7 @@ def trim_to_fit(
 
 def _to_litellm_messages(messages: Sequence[BaseMessage]) -> list[dict]:
     """Convert LangChain messages to litellm-compatible dict format."""
-    role_map = {"human": "user", "ai": "assistant", "system": "system", "tool": "tool"}
-    result = []
-    for msg in messages:
-        role = role_map.get(msg.type, "user")
-        content = msg.content if isinstance(msg.content, str) else str(msg.content)
-        entry: dict = {"role": role, "content": content}
-        if isinstance(msg, AIMessage) and msg.tool_calls:
-            entry["tool_calls"] = [
-                {"id": tc.get("id", ""), "type": "function",
-                 "function": {"name": tc["name"], "arguments": json.dumps(tc.get("args", {}))}}
-                for tc in msg.tool_calls
-            ]
-        if isinstance(msg, ToolMessage):
-            entry["tool_call_id"] = getattr(msg, "tool_call_id", "")
-        result.append(entry)
-    return result
+    return [message_to_litellm(msg) for msg in messages]
 
 
 def _group_tool_segments(messages: list[BaseMessage]) -> list[list[BaseMessage]]:

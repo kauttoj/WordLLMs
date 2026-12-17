@@ -62,3 +62,39 @@ export async function fetchEffortCapability(provider: string, model: string): Pr
   })
   return capability
 }
+
+/** Return the dropdown effort options for a fetched capability (falling back conservatively). */
+export function resolveEffortOptions(capability: ModelCapability | null | undefined): string[] {
+  return capability?.supported_efforts.length ? capability.supported_efforts : CONSERVATIVE_EFFORTS
+}
+
+/**
+ * Clamp a saved effort tier against a newly-fetched model capability ladder.
+ * Mirrors the backend clamp in `providers/effort.py` — nearest LOWER tier first,
+ * then nearest higher, then the model's default. Returns `null` when unchanged.
+ */
+export function clampEffortTier(current: string, capability: ModelCapability): string | null {
+  const ladder = capability.supported_efforts
+  if (ladder.length === 0 || ladder.includes(current)) return null
+
+  const idx = EFFORT_TIER_ORDER.indexOf(current)
+  let next = ''
+  if (idx !== -1) {
+    for (let i = idx - 1; i >= 0 && !next; i--) {
+      if (ladder.includes(EFFORT_TIER_ORDER[i])) next = EFFORT_TIER_ORDER[i]
+    }
+    for (let i = idx + 1; i < EFFORT_TIER_ORDER.length && !next; i++) {
+      if (ladder.includes(EFFORT_TIER_ORDER[i])) next = EFFORT_TIER_ORDER[i]
+    }
+  }
+  return next || (ladder.includes(capability.default_effort) ? capability.default_effort : ladder[0])
+}
+
+/** Format an amber warning notice when capabilities are unconfirmed or carry override warnings. */
+export function formatEffortNotice(capability: ModelCapability | null | undefined, fallbackNotice: string): string {
+  if (capability === null) return fallbackNotice
+  if (!capability) return ''
+  if (capability.warnings.length) return capability.warnings.join(' ')
+  if (capability.source === 'inferred' || capability.source === 'fallback') return fallbackNotice
+  return ''
+}

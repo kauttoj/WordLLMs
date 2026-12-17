@@ -31,43 +31,9 @@ class Message(BaseModel):
     content: str | list[dict[str, Any]]  # str for text, list for multimodal (images)
 
 
-class OpenAICredentials(BaseModel):
-    api_key: str
-    base_url: str | None = None
-
-
-class AzureCredentials(BaseModel):
-    api_key: str
-    endpoint: str = ""
-    api_version: str = "2025-04-01-preview"
-    deployment_name: str = ""
-
-
-class GeminiCredentials(BaseModel):
-    api_key: str
-
-
-class GroqCredentials(BaseModel):
-    api_key: str
-
-
-class OllamaCredentials(BaseModel):
-    base_url: str = "http://localhost:11434"
-
-
-class LmstudioCredentials(BaseModel):
-    base_url: str = "http://localhost:1234/v1"
-
-
-class AnthropicCredentials(BaseModel):
-    api_key: str
-
-
-class TogetherAICredentials(BaseModel):
-    api_key: str
-
-
-Credentials = OpenAICredentials | AzureCredentials | GeminiCredentials | GroqCredentials | OllamaCredentials | LmstudioCredentials | AnthropicCredentials | TogetherAICredentials
+ProviderName = Literal[
+    "openai", "azure", "gemini", "groq", "ollama", "lmstudio", "anthropic", "togetherai"
+]
 
 
 def to_langchain_messages(messages: list[Message]) -> list[BaseMessage]:
@@ -90,24 +56,9 @@ def to_langchain_messages(messages: list[Message]) -> list[BaseMessage]:
     return converted
 
 
-def from_langchain_message(msg: BaseMessage) -> Message:
-    """Convert LangChain BaseMessage back to API Message schema."""
-    role_map = {
-        "human": "user",
-        "ai": "assistant",
-        "system": "system",
-    }
-
-    role = role_map.get(msg.type)
-    if not role:
-        raise ValueError(f"Unsupported LangChain message type: {msg.type}")
-
-    return Message(role=role, content=msg.content)
-
-
 class ChatRequest(BaseModel):
     messages: list[Message]
-    provider: Literal["openai", "azure", "gemini", "groq", "ollama", "lmstudio", "anthropic", "togetherai"]
+    provider: ProviderName
     model: str
     credentials: dict[str, Any]
     temperature: float = Field(default=1.0, ge=0, le=2)
@@ -125,7 +76,7 @@ class ChatRequest(BaseModel):
 
 class AgentRequest(BaseModel):
     messages: list[Message]
-    provider: Literal["openai", "azure", "gemini", "groq", "ollama", "lmstudio", "anthropic", "togetherai"]
+    provider: ProviderName
     model: str
     credentials: dict[str, Any]
     tools: list[str] = Field(default_factory=list)
@@ -154,7 +105,7 @@ class ClientToolResult(BaseModel):
 class AgentContinueRequest(BaseModel):
     session_id: str
     tool_results: list[ClientToolResult]
-    provider: Literal["openai", "azure", "gemini", "groq", "ollama", "lmstudio", "anthropic", "togetherai"]
+    provider: ProviderName
     model: str
     credentials: dict[str, Any]
     temperature: float = Field(default=1, ge=0, le=2)
@@ -168,18 +119,9 @@ class AgentContinueRequest(BaseModel):
     enable_todos: bool = False  # Opt-in TodoWrite capability (single agent mode only)
 
 
-class AgentSessionInfo(BaseModel):
-    tool_names: list[str]
-
-
-class SSEEvent(BaseModel):
-    event: Literal["text", "tool_call", "tool_result", "client_tool_call", "error", "done"]
-    data: dict[str, Any]
-
-
 class MultiAgentExpertConfig(BaseModel):
     """Configuration for one expert model."""
-    provider: Literal["openai", "azure", "gemini", "groq", "ollama", "lmstudio", "anthropic", "togetherai"]
+    provider: ProviderName
     model: str
     credentials: dict[str, Any]
     temperature: float = Field(default=1, ge=0, le=2)
@@ -191,9 +133,7 @@ class MultiAgentRequest(BaseModel):
     """Request for multiagent processing."""
     messages: list[Message]
     mode: Literal["parallel", "collaborative"]
-    operating_mode: Literal["combined", "legacy"] = Field(default="combined")
     max_rounds: int = Field(default=3, ge=1, le=50)
-    use_expert_memory: bool = Field(default=True)
     expert_full_history: bool = Field(default=False)  # Give experts cross-turn conversation history
     use_expert_parallelization: bool = Field(default=True)  # True = async parallel, False = sequential LangGraph
     conversation_id: str | None = None  # Enables unified cross-mode conversation history
@@ -201,13 +141,11 @@ class MultiAgentRequest(BaseModel):
     experts: list[MultiAgentExpertConfig] = Field(min_length=2, max_length=4)
     overseer: MultiAgentExpertConfig
     synthesizer: MultiAgentExpertConfig | None = None  # If None, use overseer
-    formatter: MultiAgentExpertConfig | None = None  # Cheap model for legacy mode tag extraction fallback
 
     tools: list[str] = Field(default_factory=list)
 
     recursion_limit: int = Field(default=120, ge=1)
     llm_timeout: int = Field(default=90, ge=5)  # Seconds per LLM API call
-    filter_thinking: bool = Field(default=True)
     language: str | None = None  # If provided, used for system prompt language
     additional_system_prompt: str | None = None  # Appended to system prompt as behavioral instructions
     attachments: list[Attachment] = Field(default_factory=list)

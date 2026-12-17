@@ -11,10 +11,7 @@ import re
 
 from langchain.agents.middleware.todo import WRITE_TODOS_SYSTEM_PROMPT
 
-try:
-    from ..tools import WRITE_WORD_TOOLS
-except ImportError:
-    from tools import WRITE_WORD_TOOLS
+from ..tools import WRITE_WORD_TOOLS
 
 
 def inject_behavior(prompt: str, behavior: str | None) -> str:
@@ -223,28 +220,22 @@ Provide well-reasoned, accurate, and professional responses. You can read and an
 
 def generate_multiagent_expert_prompt(
     expert_name: str,
-    expert_index: int,
     total_experts: int,
     round_num: int,
-    use_memory: bool = False,
     memory_content: str = "",
     mode: Literal["parallel", "collaborative"] = "parallel",
     language: str = "English",
-    legacy_mode: bool = False,
     tools: list | None = None,
 ) -> str:
     """Build expert prompt with contextual instructions for multiagent mode.
 
     Args:
         expert_name: Name of the expert (e.g., "Expert_1")
-        expert_index: 0-based index of this expert
         total_experts: Total number of experts in the session
         round_num: Current round number (1-indexed)
-        use_memory: Whether to append saved memory from previous rounds
-        memory_content: Expert's saved memory content
+        memory_content: Expert's saved memory content from previous rounds
         mode: "parallel" or "collaborative"
         language: Target language for communication
-        legacy_mode: If True, instruct expert to use markdown sections for output
         tools: Tool objects bound to this expert (used for listing and guidance)
 
     Returns:
@@ -352,21 +343,7 @@ You can read the document but CANNOT edit it. The Overseer makes final decisions
             prompt += f"Your private analytical notes from the previous round:\n<my_memory>\n{memory_content}\n</my_memory>\nReview these notes. Do not abandon your previous independent logic simply because other experts disagree. Use this to maintain your analytical rigor.\n\n"
 
         # Instruct expert on final output format
-        if legacy_mode:
-            prompt += """# Response format
-After completing your work, give your final response using EXACTLY this XML tag format below. Contain all your responses inside <public> and <private> tags, **no text outside these tags**.
-
----
-<public>
-Your public response visible to others, including your assessment or critique, proposed changes, and reasoning.
-</public>
-<private>
-Brief personal notes to carry over to the next discussion round (key points, open questions, or items to double-check). Not shared with other experts.
-</private>
-
-"""
-        else:
-            prompt += """# Response format
+        prompt += """# Response format
 After using tools to gather information and completing your analysis, produce your final response.
 
 Your final response must include your public content (visible to others) and brief personal notes to carry over to the next discussion round (key points, open questions, or items to double-check).

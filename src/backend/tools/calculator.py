@@ -1,18 +1,6 @@
 import math
-import operator
 from langchain_core.tools import tool
 
-
-# Safe math operations
-SAFE_OPERATORS = {
-    "+": operator.add,
-    "-": operator.sub,
-    "*": operator.mul,
-    "/": operator.truediv,
-    "//": operator.floordiv,
-    "%": operator.mod,
-    "**": operator.pow,
-}
 
 SAFE_FUNCTIONS = {
     "abs": abs,

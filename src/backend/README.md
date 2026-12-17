@@ -109,16 +109,8 @@ src/backend/
 ├── prompts/
 │   └── system_prompts.py        # All system prompt generators, inject_behavior(), inject_document()
 ├── providers/
-│   ├── base.py                  # Unified ChatLiteLLM factory (create_model) + WORDLLMS_USE_LEGACY=1 fallback
-│   ├── effort.py                # Reasoning-effort capability resolution & model_efforts.json overrides
-│   ├── provider_openai.py       # Legacy OpenAI module
-│   ├── provider_anthropic.py    # Legacy Anthropic module
-│   ├── provider_azure.py        # Legacy Azure OpenAI / AI Services module
-│   ├── provider_gemini.py       # Legacy Google Gemini module
-│   ├── provider_groq.py         # Legacy Groq module
-│   ├── provider_togetherai.py   # Legacy Together AI module
-│   ├── provider_ollama.py       # Legacy Ollama module
-│   └── provider_lmstudio.py     # Legacy LM Studio module
+│   ├── base.py                  # Unified ChatLiteLLM factory (create_model)
+│   └── effort.py                # Reasoning-effort capability resolution & model_efforts.json overrides
 └── tools/
     ├── __init__.py              # Tool registry & expert/supervisor category splits
     ├── web.py                   # web_search (Tavily), fetch_url
@@ -129,18 +121,18 @@ src/backend/
 
 ### Providers
 
-By default, `providers/base.py` creates `_TaggedChatLiteLLM` (`langchain-litellm`) instances for all **8 providers** with `litellm.drop_params = True`. Setting `WORDLLMS_USE_LEGACY=1` falls back to the legacy per-provider LangChain classes:
+`providers/base.py` creates `_TaggedChatLiteLLM` (`langchain-litellm`) instances for all **8 providers** with `litellm.drop_params = True`:
 
-| Provider | LiteLLM Model Prefix | Legacy Module / Class |
-|----------|----------------------|-----------------------|
-| OpenAI | `openai/<model>` | `provider_openai.py` (`ChatOpenAI`) |
-| Anthropic | `anthropic/<model>` | `provider_anthropic.py` (`ChatAnthropic`) |
-| Azure | `azure/<deployment>` (`gpt-*`) or `azure_ai/<model>` | `provider_azure.py` (`AzureChatOpenAI` / Foundry) |
-| Google Gemini | `gemini/<model>` | `provider_gemini.py` (`ChatGoogleGenerativeAI`) |
-| Groq | `groq/<model>` | `provider_groq.py` (`ChatGroq`) |
-| Together AI | `together_ai/<model>` | `provider_togetherai.py` (`ChatOpenAI`) |
-| Ollama | `ollama_chat/<model>` | `provider_ollama.py` (`ChatOllama`) |
-| LM Studio | `lm_studio/<model>` | `provider_lmstudio.py` (`ChatOpenAI`) |
+| Provider | LiteLLM Model Prefix |
+|----------|----------------------|
+| OpenAI | `openai/<model>` |
+| Anthropic | `anthropic/<model>` |
+| Azure | `azure/<deployment>` (`gpt-*`) or `azure_ai/<model>` |
+| Google Gemini | `gemini/<model>` |
+| Groq | `groq/<model>` |
+| Together AI | `together_ai/<model>` |
+| Ollama | `ollama_chat/<model>` |
+| LM Studio | `lm_studio/<model>` |
 
 `providers/effort.py` resolves reasoning-effort tiers (`none`, `low`, `medium`, `high`, `xhigh`, `max`) using `model_efforts.json` overrides, litellm capability metadata, base-model name inference, and conservative fallbacks.
 
@@ -156,7 +148,7 @@ By default, `providers/base.py` creates `_TaggedChatLiteLLM` (`langchain-litellm
 
 **Client-side Word tools** (28 tools, executed in browser via Office.js):
 
-`tools/word_tools.py` is the single source of truth for every Word tool's name, description, schema, and category. It splits them into `READ_TOOLS` (6), `SELECT_TOOLS` (4), and `WRITE_TOOLS` (18), and derives `CLIENT_TOOL_CATEGORY` from that split. `tools/__init__.py` derives `READ_ONLY_WORD_TOOLS` / `WRITE_WORD_TOOLS` from it, which is how multi-agent mode restricts expert access (experts get read + select + server/MCP tools; supervisors get everything the user enabled).
+`tools/word_tools.py` is the single source of truth for every Word tool's name, description, schema, and category. It splits them into `READ_TOOLS` (6), `SELECT_TOOLS` (4), and `WRITE_TOOLS` (18), and derives `CLIENT_TOOL_CATEGORY` from that split. `main.py` derives the expert/supervisor tool split from `CLIENT_TOOL_CATEGORY` (experts get read + select + server/MCP tools; supervisors get everything the user enabled).
 
 The frontend holds only the Office.js executors (`src/frontend/utils/wordTools.ts`) and fetches names and descriptions from `/api/tools`; a parity check fails loudly if the two registries ever diverge.
 
@@ -169,7 +161,7 @@ The frontend holds only the Office.js executors (`src/frontend/utils/wordTools.t
 
 **Multi-Agent** (`agents/chat_multiagent.py`):
 - **Parallel mode**: 2–4 experts run concurrently (via `ToolBroker` batching client tool calls) or sequentially; Synthesizer combines results and applies document edits
-- **Collaborative mode**: Experts discuss across rounds (1–50) with private memory in Combined (tools + JSON schema) or Legacy (`<public>`/`<private>` XML + optional Formatter fallback) mode; Overseer evaluates rounds and performs final actions
+- **Collaborative mode**: Experts discuss across rounds (1–50) with private memory using combined tools + JSON schema structured output; Overseer evaluates rounds and performs final actions
 - Expert/supervisor tool separation (experts get read + select tools, supervisor gets everything enabled)
 
 ### Conversation History & Profile Storage
@@ -196,14 +188,6 @@ Set breakpoints in Python files and use the VSCode debug configurations:
 - [providers/base.py](providers/base.py) & [providers/effort.py](providers/effort.py) — Model factory & reasoning effort
 - [tools/](tools/) — Tool implementations & schemas
 
-### Disable Streaming for Easier Debugging
-
-1. Open [agents/chat_agent.py](agents/chat_agent.py)
-2. Change `ENABLE_STREAM = True` to `ENABLE_STREAM = False` (line 33)
-3. Restart the server
-
-Remember to re-enable streaming before production use.
-
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -212,7 +196,6 @@ Remember to re-enable streaming before production use.
 | `DATA_DIR` | *(unset; `/app/data` in Docker)* | Legacy/Docker profile folder override (fallback if `WORDLLMS_PROFILE_DIR` is unset; otherwise uses `~/.wordllms/profile.json` or `~/Documents/WordLLMs`) |
 | `RUNNING_IN_DOCKER` | *(unset; `1` in Docker)* | Clamps profile folder browsing to the mounted volume and rewrites `localhost`/`127.0.0.1` to `host.docker.internal` for local LLM providers |
 | `WORDLLMS_HOST_PATH` | *(unset)* | Host-side filesystem path mapped to `/app/data` in Docker (used by the UI to display Windows/host paths) |
-| `WORDLLMS_USE_LEGACY` | *(unset)* | Set to `1` to bypass `ChatLiteLLM` and fall back to legacy per-provider LangChain classes |
 
 All provider credentials and model parameters are stored in the profile's `settings.json` and passed per request from the frontend.
 

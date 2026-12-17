@@ -18,7 +18,7 @@ export interface BaseChatCompletionOptions {
   attachments?: { id: string; filename: string }[]
   attachmentCharLimit: number
   documentContent?: string // Full Word document text, attached fresh every turn (chat mode only)
-  onStream: (text: string, speaker?: string, forceNew?: boolean) => void
+  onStream: (text: string, speaker?: string) => void
   onCost?: (cost: CostInfo) => void // Cost of the full response (attaches to last bubble)
   onTurn?: (turn: number) => void // Backend-assigned ConversationStore turn for this request's user message
 }
@@ -29,7 +29,6 @@ export interface OpenAIOptions extends BaseChatCompletionOptions {
   config: {
     apiKey: string
     baseURL?: string
-    dangerouslyAllowBrowser?: boolean
   }
 }
 
@@ -96,17 +95,13 @@ export interface AgentOptions extends BaseChatCompletionOptions {
   tools?: string[]
   mcpTools?: string[] // MCP tool names (already in backend format)
   onToolCall?: (toolName: string, args: any) => void
-  onToolResult?: (toolName: string, result: string) => void
-  onNewBlock?: () => void
   recursionLimit: number
   enableTodos?: boolean
-  checkpointId?: string
   // Provider-specific options
   model?: string
   config?: {
     apiKey: string
     baseURL?: string
-    dangerouslyAllowBrowser?: boolean
   }
   ollamaModel?: string
   ollamaEndpoint?: string
@@ -161,15 +156,12 @@ export interface MultiAgentExpertConfig {
 // MultiAgent options
 export interface MultiAgentOptions extends BaseChatCompletionOptions {
   mode: 'parallel' | 'collaborative'
-  operatingMode?: 'combined' | 'legacy'
   maxRounds: number
-  useExpertMemory?: boolean
   expertFullHistory?: boolean
   useExpertParallelization?: boolean
   experts: MultiAgentExpertConfig[]
   overseer: MultiAgentExpertConfig
   synthesizer?: MultiAgentExpertConfig
-  formatter?: MultiAgentExpertConfig
   recursionLimit: number
   language?: string
   tools?: string[]
@@ -183,7 +175,6 @@ export interface MultiAgentOptions extends BaseChatCompletionOptions {
 // MultiAgent configuration for UI settings
 export interface MultiAgentConfig {
   mode: 'parallel' | 'collaborative'
-  operatingMode: 'combined' | 'legacy'
   maxRounds: number
   expertFullHistory?: boolean
   useExpertParallelization?: boolean
@@ -201,12 +192,6 @@ export interface MultiAgentConfig {
   overseer: {
     id: string
     name: string
-    provider: supportedProviders
-    model: string
-    reasoningEffort?: string
-  }
-  formatter?: {
-    id: string
     provider: supportedProviders
     model: string
     reasoningEffort?: string

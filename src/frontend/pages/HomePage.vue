@@ -2,7 +2,6 @@
   <CheckPointsPage
     v-if="showCheckpoints"
     :thread-id="threadId"
-    :current-checkpoint-id="currentCheckpointId"
     @close="showCheckpoints = false"
     @select-thread="handleSelectThread"
   />
@@ -581,7 +580,11 @@ import { activeStreams } from '@/api/profile'
 import { fetchToolManifest, type ToolManifestEntry } from '@/api/toolManifest'
 import { toFrontendName } from '@/api/toolNames'
 import type { BotMetadata, MultiAgentConfig, MultiAgentExpertConfig } from '@/api/types'
-import { getAgentResponse, getChatResponse, getMultiAgentResponse } from '@/api/union'
+import {
+  streamAgentFromBackend as getAgentResponse,
+  streamChatFromBackend as getChatResponse,
+  streamMultiAgentFromBackend as getMultiAgentResponse,
+} from '@/api/backend'
 import CustomButton from '@/components/CustomButton.vue'
 import SingleSelect from '@/components/SingleSelect.vue'
 import CheckPointsPage from '@/pages/checkPointsPage.vue'
@@ -602,6 +605,7 @@ import { ToolCallMessage } from '@/utils/messageTypes'
 import useSettingForm from '@/utils/settingForm'
 import { settingPreset } from '@/utils/settingPreset'
 import { getCleanSelectedText, wordToolExecutors, WordToolName } from '@/utils/wordTools'
+import { readMultiAgentConfig } from '@/utils/multiAgentConfig'
 
 defineOptions({ name: 'Home' })
 
@@ -681,7 +685,7 @@ onActivated(() => {
   quickActionSlots.value = getQuickActionSlots()
   systemPromptPresets.value = getSystemPromptPresets()
   resolveActiveSystemPrompt()
-  multiAgentConfig.value = loadMultiAgentConfig()
+  multiAgentConfig.value = readMultiAgentConfig()
   // Retry a manifest fetch that failed earlier (e.g. backend not yet up at
   // first mount). This page is kept alive, so onMounted never fires again.
   if (!toolManifest.value) void loadToolManifest()
@@ -751,7 +755,6 @@ async function applyQuickActionSlot(slot: QuickActionSlot) {
   const lang = settingForm.value.replyLanguage
   userInput.value = slot.userPrompt.replace(/\$\{language\}/g, lang)
   await nextTick()
-  adjustTextareaHeight()
   inputTextarea.value?.focus()
 }
 
@@ -779,9 +782,6 @@ const editingMessageIndex = ref<number | null>(null)
 const editText = ref('')
 let editTextareaEl: HTMLTextAreaElement | null = null
 const showCheckpoints = ref(false)
-// LangGraph checkpoint persistence has been removed alongside browser-mode.
-// Thread restoration now uses the backend /api/threads endpoints.
-const currentCheckpointId = ref<string>('')
 
 // Context size tracking
 const contextStats = ref({ chars: 0, tokens: 0 })
@@ -888,35 +888,7 @@ async function handleDrop(e: DragEvent) {
 // MultiAgent state
 const multiAgentExpertCount = useStorage('multiAgentExpertCount', 2)
 
-// Load multiagent configuration from localStorage
-const loadMultiAgentConfig = (): MultiAgentConfig | null => {
-  const stored = localStorage.getItem('multiAgentConfig')
-  if (stored) {
-    try {
-      const parsed = JSON.parse(stored) as MultiAgentConfig
-      // Migrate: ensure operatingMode exists
-      if (!parsed.operatingMode) {
-        parsed.operatingMode = 'combined'
-      }
-      // Migrate: ensure exactly 4 expert slots
-      while (parsed.experts.length < 4) {
-        const idx = parsed.experts.length + 1
-        parsed.experts.push({
-          id: `expert_${idx}`,
-          name: `Expert_${idx}`,
-          provider: 'openai',
-          model: '',
-        })
-      }
-      return parsed
-    } catch {
-      return null
-    }
-  }
-  return null
-}
-
-const multiAgentConfig = ref<MultiAgentConfig | null>(loadMultiAgentConfig())
+const multiAgentConfig = ref<MultiAgentConfig | null>(readMultiAgentConfig())
 
 // Mode stored in multiAgentConfig (single source of truth)
 const multiAgentMode = computed({
@@ -935,24 +907,6 @@ const availableExpertCounts = computed(() => {
   for (let i = 2; i <= Math.max(2, max); i++) counts.push(i)
   return counts
 })
-
-// Speaker color palette for multi-agent responses
-const SPEAKER_COLORS: Record<string, string> = {
-  Expert_1: '#3B82F6', // Blue
-  Expert_2: '#10B981', // Green
-  Expert_3: '#F59E0B', // Amber
-  Expert_4: '#EF4444', // Red
-  Expert_5: '#8B5CF6', // Purple
-  Synthesizer: '#6366F1', // Indigo
-  Collaborator: '#EC4899', // Pink
-  Overseer: '#14B8A6', // Teal
-  'Final Answer': '#6366F1', // Indigo
-}
-
-function getSpeakerColor(speaker: string | undefined): string {
-  if (!speaker) return '#6B7280' // Default gray
-  return SPEAKER_COLORS[speaker] || '#6B7280'
-}
 
 // Agent state - tracks which message should receive the response
 const agentResponseMessageIndex = ref<number | null>(null)
@@ -1178,7 +1132,6 @@ async function startNewChat() {
   console.log('[HomePage] New chat started, thread:', threadId.value)
 
   await nextTick()
-  adjustTextareaHeight()
 }
 
 function stopGeneration() {
@@ -1188,8 +1141,6 @@ function stopGeneration() {
   }
   loading.value = false
 }
-
-function adjustTextareaHeight() {}
 
 async function scrollToBottom() {
   await nextTick()
@@ -1264,7 +1215,6 @@ async function restoreDraft(text: string, attachments: { id: string; filename: s
     pendingAttachments.value = attachments.map(a => ({ id: a.id, filename: a.filename }))
   }
   await nextTick()
-  adjustTextareaHeight()
 }
 
 async function sendMessage() {
@@ -1316,8 +1266,7 @@ async function sendMessage() {
     pendingAttachments.value = []
 
     await nextTick()
-    adjustTextareaHeight()
-
+  
     // Get selected text from Word (clean: tracked-change deletions stripped)
     let selectedText = ''
     if (useSelectedText.value) {
@@ -1354,25 +1303,7 @@ async function sendMessage() {
       await restoreDraft(draftText, messageAttachments)
     }
   } catch (error: any) {
-    if (error.name === 'AbortError') {
-      // Stopped before anything was stored: the bubble goes away, so the text
-      // has to come back to the composer rather than vanish entirely.
-      if (rollbackUnstoredUserMessage()) {
-        await restoreDraft(draftText, messageAttachments)
-      }
-      messageUtil.info(t('generationStop'))
-      await saveConversationToThread()
-      refreshContextStats()
-    } else {
-      console.error(error)
-      messageUtil.error(t('failedToResponse'))
-      if (!rollbackUnstoredUserMessage()) {
-        incompleteResponse.value = true
-      } else {
-        await restoreDraft(draftText, messageAttachments)
-      }
-      await saveConversationToThread()
-    }
+    await handleChatTurnError(error, draftText, messageAttachments)
   } finally {
     loading.value = false
     abortController.value = null
@@ -1384,6 +1315,30 @@ async function sendMessage() {
  * Runs one turn. Returns false when the turn failed, so the caller can decide
  * whether to put the user's draft back in the composer (see sendMessage).
  */
+async function handleChatTurnError(
+  error: any,
+  draftText: string,
+  draftAttachments: { id: string; filename: string }[],
+) {
+  if (error?.name === 'AbortError') {
+    if (rollbackUnstoredUserMessage()) {
+      await restoreDraft(draftText, draftAttachments)
+    }
+    messageUtil.info(t('generationStop'))
+    await saveConversationToThread()
+    refreshContextStats()
+  } else {
+    console.error(error)
+    messageUtil.error(t('failedToResponse'))
+    if (!rollbackUnstoredUserMessage()) {
+      incompleteResponse.value = true
+    } else {
+      await restoreDraft(draftText, draftAttachments)
+    }
+    await saveConversationToThread()
+  }
+}
+
 async function processChat(
   userMessage: HumanMessage,
   systemMessage?: string,
@@ -1426,7 +1381,6 @@ async function processChat(
       config: {
         apiKey: settings.openaiAPIKey,
         baseURL: settings.openaiBasePath,
-        dangerouslyAllowBrowser: true,
       },
       maxContextTokens: settings.openaiMaxContextTokens,
       temperature: settings.openaiTemperature,
@@ -1602,32 +1556,18 @@ async function processChat(
       experts.push(buildProviderConfigForRole(expert.provider, expert.model, expert.reasoningEffort))
     }
 
-    // Build overseer and synthesizer configs (use overseer for both)
+    // Build overseer config (synthesizer defaults to overseer on the backend)
     const overseerConfig = buildProviderConfigForRole(
       config.overseer.provider, config.overseer.model, config.overseer.reasoningEffort,
     )
-    const synthesizerConfig = buildProviderConfigForRole(
-      config.overseer.provider, config.overseer.model, config.overseer.reasoningEffort,
-    )
-
-    // Build formatter config if configured (legacy mode only)
-    const formatterConfig = config.formatter?.model?.trim()
-      ? buildProviderConfigForRole(
-          config.formatter.provider, config.formatter.model, config.formatter.reasoningEffort,
-        )
-      : undefined
 
     await getMultiAgentResponse({
       mode: multiAgentMode.value,
-      operatingMode: multiAgentConfig.value?.operatingMode ?? 'combined',
       maxRounds: multiAgentConfig.value?.maxRounds ?? 3,
-      useExpertMemory: true,
       expertFullHistory: multiAgentConfig.value?.expertFullHistory ?? false,
       useExpertParallelization: multiAgentConfig.value?.useExpertParallelization ?? true,
       experts,
       overseer: overseerConfig,
-      synthesizer: synthesizerConfig,
-      formatter: formatterConfig,
       recursionLimit: settings.agentMaxIterations,
       llmTimeout: settings.llmTimeout,
       language: languageParam,
@@ -1730,13 +1670,9 @@ async function processChat(
         abortSignal: abortController.value?.signal,
         threadId: threadId.value,
         conversationId: threadId.value,
-        checkpointId: currentCheckpointId.value,
         attachments,
         attachmentCharLimit: settings.attachmentCharLimit,
         onStream: (text: string) => {
-          console.log('[HomePage] onStream received:', text.length, 'chars')
-          console.log('[HomePage] Preview:', text.substring(0, 50))
-
           // Create response message on first stream (after tool calls have been added)
           if (agentResponseMessageIndex.value === null) {
             history.value.push(new AIMessage(text))
@@ -1755,12 +1691,6 @@ async function processChat(
           liveCharsDelta.value += toolName.length + 20
           scrollToBottom()
         },
-        onToolResult: (_toolName: string, _result: string) => {
-          // No-op: tool completion is implicit, no need to show separate completion message
-        },
-        onNewBlock: () => {
-          agentResponseMessageIndex.value = null
-        },
         onCost: (cost: CostInfo) => {
           const idx = agentResponseMessageIndex.value ?? history.value.length - 1
           messageCostMap.value[idx] = cost
@@ -1774,12 +1704,7 @@ async function processChat(
   } else {
     let documentContent: string | undefined
     if (includeDocument.value) {
-      documentContent = await Word.run(async (context) => {
-        const body = context.document.body
-        body.load('text')
-        await context.sync()
-        return body.text ?? ''
-      })
+      documentContent = await wordToolExecutors.getDocumentContent({})
     }
 
     await getChatResponse(
@@ -1797,8 +1722,6 @@ async function processChat(
         attachments,
         attachmentCharLimit: settings.attachmentCharLimit,
         onStream: (text: string) => {
-          console.log('[HomePage] onStream received:', text.length, 'chars')
-          console.log('[HomePage] Preview:', text.substring(0, 50))
           const lastIndex = history.value.length - 1
           history.value[lastIndex] = new AIMessage(text)
           liveCharsDelta.value = userMsgLength + text.length
@@ -1920,17 +1843,6 @@ function rollbackUnstoredUserMessage(): boolean {
   return true
 }
 
-/** Remove partial AI/tool responses after the last user message and persist thread. */
-async function cleanupFailedResponseAndSave() {
-  for (let i = history.value.length - 1; i >= 0; i--) {
-    if (history.value[i] instanceof HumanMessage) {
-      truncateHistoryAndMaps(i + 1)
-      break
-    }
-  }
-  await saveConversationToThread()
-}
-
 function resizeEditTextarea(el: HTMLTextAreaElement) {
   el.style.height = 'auto'
   el.style.height = el.scrollHeight + 'px'
@@ -2030,7 +1942,6 @@ async function forkFromMessage(index: number) {
   console.log('[HomePage] Forked conversation to new thread:', newThreadId)
 
   await nextTick()
-  adjustTextareaHeight()
 }
 
 async function retryLastMessage() {
@@ -2079,23 +1990,7 @@ async function retryLastMessage() {
       await restoreDraft(originalText, savedAttachments ?? [])
     }
   } catch (error: any) {
-    if (error.name === 'AbortError') {
-      if (rollbackUnstoredUserMessage()) {
-        await restoreDraft(originalText, savedAttachments ?? [])
-      }
-      messageUtil.info(t('generationStop'))
-      await saveConversationToThread()
-      refreshContextStats()
-    } else {
-      console.error(error)
-      messageUtil.error(t('failedToResponse'))
-      if (!rollbackUnstoredUserMessage()) {
-        incompleteResponse.value = true
-      } else {
-        await restoreDraft(originalText, savedAttachments ?? [])
-      }
-      await saveConversationToThread()
-    }
+    await handleChatTurnError(error, originalText, savedAttachments ?? [])
   } finally {
     loading.value = false
     abortController.value = null
@@ -2119,8 +2014,7 @@ function checkApiKey() {
   }
 
   // In multi-agent mode, validate keys for every provider actually used by
-  // experts / overseer / (legacy) formatter — the top-bar provider dropdown
-  // is irrelevant to multi-agent routing.
+  // experts / overseer — the top-bar provider dropdown is irrelevant.
   if (mode.value === 'multiagent') {
     const config = multiAgentConfig.value
     if (!config) {
@@ -2133,9 +2027,6 @@ function checkApiKey() {
       usedProviders.add(config.experts[i].provider as supportedPlatforms)
     }
     usedProviders.add(config.overseer.provider as supportedPlatforms)
-    if (config.operatingMode === 'legacy' && config.formatter?.model?.trim()) {
-      usedProviders.add(config.formatter.provider as supportedPlatforms)
-    }
     for (const provider of usedProviders) {
       if (!checkAuth({ ...baseAuth, type: provider })) {
         messageUtil.error(`${t('noAPIKey')} (${provider})`)
@@ -2357,14 +2248,6 @@ async function initData() {
   insertType.value = (localStorage.getItem(localStorageKey.insertType) as insertTypes) || 'replace'
 }
 
-// LangGraph mid-thread checkpoint restoration is no longer supported.
-// CheckPointsPage emits 'select-thread' for full-thread loading instead.
-
-async function getThreadCreatedAt(targetThreadId: string): Promise<string> {
-  const existing = await fetchThread(targetThreadId)
-  return existing?.createdAt || new Date().toISOString()
-}
-
 function generateThreadTitle(messages: SerializedMessage[]): string {
   const firstUserMsg = messages.find(m => m.role === 'user')
   if (!firstUserMsg) {
@@ -2424,7 +2307,7 @@ async function saveConversationToThread() {
     const thread: BackendThread = {
       id: threadId.value,
       title,
-      createdAt: await getThreadCreatedAt(threadId.value),
+      createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       messages: serializedMessages,
       mode: mode.value,
@@ -2454,7 +2337,6 @@ async function loadThreadHistory(targetThreadId: string) {
       messageAttachmentsMap.clear()
       messageCostMap.value = {}
       messageTurnMap.value = {}
-      currentCheckpointId.value = ''
       contextStats.value = { chars: 0, tokens: 0 }
       liveCharsDelta.value = 0
       return

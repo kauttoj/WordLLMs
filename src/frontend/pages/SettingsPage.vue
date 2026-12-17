@@ -887,19 +887,18 @@ import {
   disconnectMcpServer,
   fetchMcpServers,
   type McpServerInfo,
-  type McpToolInfo,
 } from '@/api/backend'
 import {
-  CONSERVATIVE_EFFORTS,
+  clampEffortTier,
   EFFORT_PLATFORMS,
-  EFFORT_TIER_ORDER,
   fetchEffortCapability,
+  formatEffortNotice,
   type ModelCapability,
+  resolveEffortOptions,
 } from '@/api/modelCapabilities'
 import {
   activeStreams,
   browseProfileDir,
-  profileHostPath,
   profilePath,
   switchProfile,
   toContainerPath,
@@ -925,6 +924,7 @@ import {
   type SystemPromptPreset,
 } from '@/utils/constant'
 import { localStorageKey } from '@/utils/enum'
+import { createDefaultMultiAgentConfig, readMultiAgentConfig } from '@/utils/multiAgentConfig'
 import useSettingForm from '@/utils/settingForm'
 import { Setting_Names, SettingNames, settingPreset } from '@/utils/settingPreset'
 const { t } = useI18n()
@@ -963,45 +963,7 @@ const editingPresetId = ref<string>('')
 const editingPreset = ref<SystemPromptPreset>({ id: '', name: '', systemPrompt: '' })
 
 // MultiAgent configuration state
-const multiAgentConfig = ref<MultiAgentConfig>({
-  mode: 'parallel',
-  operatingMode: 'combined',
-  maxRounds: 3,
-  expertFullHistory: false,
-  useExpertParallelization: true,
-  experts: [
-    {
-      id: 'expert_1',
-      name: 'Expert_1',
-      provider: 'openai',
-      model: '',
-    },
-    {
-      id: 'expert_2',
-      name: 'Expert_2',
-      provider: 'anthropic',
-      model: '',
-    },
-    {
-      id: 'expert_3',
-      name: 'Expert_3',
-      provider: 'gemini',
-      model: '',
-    },
-    {
-      id: 'expert_4',
-      name: 'Expert_4',
-      provider: 'openai',
-      model: '',
-    },
-  ],
-  overseer: {
-    id: 'overseer',
-    name: 'Overseer',
-    provider: 'anthropic',
-    model: '',
-  },
-})
+const multiAgentConfig = ref<MultiAgentConfig>(createDefaultMultiAgentConfig())
 
 // Tool enable/disable state
 const enabledWordTools = ref<Set<string>>(new Set())
@@ -1105,32 +1067,11 @@ const modelCapabilities = ref<Record<string, ModelCapability | null>>({})
 
 const effortPlatformFromItem = (item: string): string => item.replace(/ReasoningEffort$/, '')
 
-// Snap a stale stored value (e.g. `max` saved while on Sonnet, model switched
-// to Haiku which caps at `high`) to the nearest tier the new ladder actually
-// supports, so the form never holds a value the dropdown can't render.
 const coerceEffortValue = (platform: string, capability: ModelCapability) => {
   const key = `${platform}ReasoningEffort` as SettingNames
-  const ladder = capability.supported_efforts
-  if (ladder.length === 0) return // control is hidden entirely; nothing to coerce
-  const current = settingForm.value[key] as string
-  if (ladder.includes(current)) return
-
-  // Nearest LOWER supported tier first (so `max` -> `high`), then nearest
-  // higher, then the model's default. This deliberately mirrors the backend
-  // clamp in providers/effort.py, so the value shown here is the value that
-  // will actually be sent.
-  const idx = EFFORT_TIER_ORDER.indexOf(current)
-  let next = ''
-  if (idx !== -1) {
-    for (let i = idx - 1; i >= 0 && !next; i--) {
-      if (ladder.includes(EFFORT_TIER_ORDER[i])) next = EFFORT_TIER_ORDER[i]
-    }
-    for (let i = idx + 1; i < EFFORT_TIER_ORDER.length && !next; i++) {
-      if (ladder.includes(EFFORT_TIER_ORDER[i])) next = EFFORT_TIER_ORDER[i]
-    }
-  }
-  if (!next) next = ladder.includes(capability.default_effort) ? capability.default_effort : ladder[0]
-  ;(settingForm.value as any)[key] = next
+  if (capability.supported_efforts.length === 0) return
+  const next = clampEffortTier(settingForm.value[key] as string, capability)
+  if (next) ;(settingForm.value as any)[key] = next
 }
 
 // A failed fetch must degrade to the conservative ladder + a notice — it must
@@ -1150,8 +1091,7 @@ const loadEffortCapability = async (platform: string) => {
 
 const getEnumSettingOptions = (item: string): string[] => {
   if (item.endsWith('ReasoningEffort')) {
-    const capability = modelCapabilities.value[effortPlatformFromItem(item)]
-    return capability?.supported_efforts.length ? capability.supported_efforts : CONSERVATIVE_EFFORTS
+    return resolveEffortOptions(modelCapabilities.value[effortPlatformFromItem(item)])
   }
   return (settingPreset[item as SettingNames] as any).optionList || []
 }
@@ -1169,12 +1109,7 @@ const isEffortHidden = (item: string): boolean => {
 // user's hand-edited model_efforts.json has a malformed entry for this model.
 const getEffortNotice = (item: string): string => {
   if (!item.endsWith('ReasoningEffort')) return ''
-  const capability = modelCapabilities.value[effortPlatformFromItem(item)]
-  if (capability === null) return t('modelCapabilitiesNotice')
-  if (!capability) return ''
-  if (capability.warnings.length) return capability.warnings.join(' ')
-  if (capability.source === 'inferred' || capability.source === 'fallback') return t('modelCapabilitiesNotice')
-  return ''
+  return formatEffortNotice(modelCapabilities.value[effortPlatformFromItem(item)], t('modelCapabilitiesNotice'))
 }
 
 const getCustomModelsKey = (platform: string): SettingNames | null => {
@@ -1608,34 +1543,9 @@ const handleDisconnectMcp = async (serverId: string) => {
 
 // MultiAgent configuration persistence
 const loadMultiAgentConfig = () => {
-  const stored = localStorage.getItem('multiAgentConfig')
-  if (stored) {
-    try {
-      const parsed = JSON.parse(stored)
-      // Migrate: ensure operatingMode and boolean flags exist
-      if (!parsed.operatingMode) {
-        parsed.operatingMode = 'combined'
-      }
-      if (parsed.useExpertParallelization === undefined) {
-        parsed.useExpertParallelization = true
-      }
-      if (parsed.expertFullHistory === undefined) {
-        parsed.expertFullHistory = false
-      }
-      // Migrate: ensure exactly 4 expert slots
-      while (parsed.experts.length < 4) {
-        const idx = parsed.experts.length + 1
-        parsed.experts.push({
-          id: `expert_${idx}`,
-          name: `Expert_${idx}`,
-          provider: 'openai',
-          model: '',
-        })
-      }
-      multiAgentConfig.value = parsed
-    } catch (error) {
-      console.error('Error loading multi-agent config:', error)
-    }
+  const loaded = readMultiAgentConfig()
+  if (loaded) {
+    multiAgentConfig.value = loaded
   }
 }
 

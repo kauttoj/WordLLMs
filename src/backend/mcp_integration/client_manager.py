@@ -29,6 +29,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import Tool as MCPTool
 
+from ..profile_store import atomic_write_json
+
 from langchain_core.tools import StructuredTool
 
 # How long to wait for a server to spawn, initialize and list its tools.
@@ -94,27 +96,30 @@ class MCPClientManager:
         self._langchain_tools: dict[str, tuple[str, StructuredTool]] = {}
         # server_id → last connection failure, surfaced by list_servers()
         self._last_errors: dict[str, str] = {}
+        self._config_error: str | None = None
         self._load_configs()
 
     # --- Config Persistence ---
 
     def _load_configs(self) -> None:
+        self._config_error = None
         if not self._config_path.exists():
             return
         try:
             data = json.loads(self._config_path.read_text(encoding="utf-8"))
+            if not isinstance(data, list):
+                raise TypeError(f"Expected a JSON list in {self._config_path.name}, got {type(data).__name__}")
             for entry in data:
                 cfg = MCPServerConfig(**entry)
                 self._configs[cfg.id] = cfg
         except (json.JSONDecodeError, OSError, TypeError) as e:
-            print(f"[MCP] Failed to load configs: {e}")
+            self._config_error = f"Failed to load MCP configs from {self._config_path}: {e}"
+            print(f"[MCP] {self._config_error}")
 
     def _save_configs(self) -> None:
-        self._config_path.parent.mkdir(parents=True, exist_ok=True)
         data = [asdict(cfg) for cfg in self._configs.values()]
-        self._config_path.write_text(
-            json.dumps(data, indent=2), encoding="utf-8"
-        )
+        atomic_write_json(self._config_path, data)
+        self._config_error = None
 
     def _assert_prefix_free(self, name: str, ignore_id: str | None = None) -> None:
         """Two server names that sanitize to the same prefix would silently
@@ -287,7 +292,7 @@ class MCPClientManager:
         print(f"[MCP] Connected to '{cfg.name}': {len(tools)} tool(s) discovered")
         return self._describe_tools(cfg.name, tools)
 
-    async def disconnect(self, server_id: str) -> None:
+    async def disconnect(self, server_id: str, *, disable_auto_connect: bool = True) -> None:
         if server_id not in self._connections:
             raise ValueError(f"MCP server not connected: {server_id}")
 
@@ -311,26 +316,34 @@ class MCPClientManager:
             self._connections.pop(server_id, None)
             for name in [n for n, (sid, _) in self._langchain_tools.items() if sid == server_id]:
                 del self._langchain_tools[name]
-            if server_id in self._configs:
+            if disable_auto_connect and server_id in self._configs:
                 self._configs[server_id].auto_connect = False
                 self._save_configs()
 
     async def disconnect_all(self) -> None:
         for sid in list(self._connections.keys()):
             try:
-                await self.disconnect(sid)
+                await self.disconnect(sid, disable_auto_connect=False)
             except Exception as e:
                 print(f"[MCP] Error disconnecting {sid}: {e}")
 
     async def auto_connect_servers(self) -> None:
-        """Reconnect servers that were connected last session."""
-        for cfg in list(self._configs.values()):
-            if cfg.auto_connect and cfg.id not in self._connections:
-                try:
-                    await self.connect(cfg.id)
-                except Exception as e:
-                    # connect() already recorded last_error and cleared auto_connect
-                    print(f"[MCP] Auto-connect failed for '{cfg.name}': {e}")
+        """Reconnect servers that were connected last session (concurrently)."""
+        targets = [
+            cfg for cfg in list(self._configs.values())
+            if cfg.auto_connect and cfg.id not in self._connections
+        ]
+        if not targets:
+            return
+
+        async def _try_connect(cfg: MCPServerConfig) -> None:
+            try:
+                await self.connect(cfg.id)
+            except Exception as e:
+                # connect() already recorded last_error and cleared auto_connect
+                print(f"[MCP] Auto-connect failed for '{cfg.name}': {e}")
+
+        await asyncio.gather(*(_try_connect(cfg) for cfg in targets))
 
     async def reload_from(self, new_config_path: Path) -> None:
         """Disconnect everything, switch to a new mcp_servers.json, auto-connect.
@@ -430,9 +443,6 @@ class MCPClientManager:
                 tools.append(entry[1])
         return tools, missing
 
-    def is_mcp_tool(self, name: str) -> bool:
-        return name.startswith("mcp_")
-
     def is_connected(self, server_id: str) -> bool:
         return server_id in self._connections
 
@@ -448,6 +458,8 @@ class MCPClientManager:
 
     def list_servers(self) -> list[dict[str, Any]]:
         """Return all server configs with connection status and discovered tools."""
+        if self._config_error:
+            raise ValueError(self._config_error)
         result = []
         for cfg in self._configs.values():
             conn = self._connections.get(cfg.id)

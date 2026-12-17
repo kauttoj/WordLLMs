@@ -1,36 +1,31 @@
-import sys
 import re
 import uuid
-import json
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Annotated, Callable, Literal, List, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Annotated, Callable, List, TypedDict
 
 if TYPE_CHECKING:
     from ..conversation_store import ConversationStore
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, ToolMessage, SystemMessage
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain.agents.middleware.todo import write_todos, Todo
+from langchain.agents.middleware.todo import write_todos
 from langgraph.graph import StateGraph, END, START
 from langgraph.graph.message import add_messages
-from langgraph.types import interrupt, Command
+from langgraph.types import Command
 from langgraph.checkpoint.memory import MemorySaver
 
-try:
-    from ..schemas import Message
-    from .utils import extract_text_from_content, get_stop_reason
-    from .context import trim_to_fit
-    from .llm_retry import invoke_with_timeout, ainvoke_with_timeout, astream_with_timeout, LLM_RETRY_POLICY
-    from ..providers.base import bind_tools_compat, get_model_name
-    from .. import pricing
-except ImportError:
-    from schemas import Message
-    from utils import extract_text_from_content, get_stop_reason
-    from context import trim_to_fit
-    from llm_retry import invoke_with_timeout, ainvoke_with_timeout, astream_with_timeout, LLM_RETRY_POLICY
-    from providers.base import bind_tools_compat, get_model_name
-    import pricing
-
-# DEBUG: Set to False to disable streaming for easier debugging
-ENABLE_STREAM = True
+from ..schemas import Message, to_langchain_messages
+from .utils import (
+    build_interrupt_sse_events,
+    classify_tool_calls,
+    execute_client_tools_via_interrupt,
+    execute_non_client_tools,
+    extract_text_from_content,
+    get_stop_reason,
+    latest_ai_message_with_tools,
+)
+from .context import trim_to_fit
+from .llm_retry import invoke_with_timeout, ainvoke_with_timeout, astream_with_timeout, LLM_RETRY_POLICY
+from ..providers.base import bind_tools_compat, get_model_name
+from .. import pricing
 
 # Max retries when the agent LLM returns empty content and no tool calls (e.g. a
 # high-reasoning-effort model exhausting its token budget on internal thinking
@@ -85,7 +80,6 @@ class ThinkingRouter:
 
 class AgentState(TypedDict):
     messages: Annotated[List[BaseMessage], add_messages]
-    todos: NotRequired[list[Todo]]
 
 # --- 2. Define Nodes ---
 
@@ -140,63 +134,40 @@ def agent_node(state: AgentState, config):
 
     return {"messages": [response]}
 
-async def tool_node(state: AgentState, config):
-    """Handles ALL tool calls from the last AI message.
+async def server_tools_node(state: AgentState, config):
+    """Execute non-client tool calls (server/MCP, write_todos, unknown) in one checkpointed step.
 
-    Server tools execute inline. Client tools interrupt for frontend
-    execution via Office.js. Multiple sequential interrupt() calls are
-    supported by LangGraph -- each Command(resume=value) continues from
-    the last interrupt point.
-
-    Async on purpose: MCP tools are coroutine-only StructuredTools, and a sync
-    node would both raise NotImplementedError on .invoke() and run inline on
-    the event loop (LangGraph calls sync nodes directly from ainvoke), so no
-    sync-to-async bridge is possible here.
+    Separated from client_tools_node so server/MCP tools never re-run when
+    LangGraph restarts client_tools_node after an interrupt() resume.
     """
     server_tools = config["configurable"].get("server_tools", [])
     server_tool_map = {t.name: t for t in server_tools}
     client_tool_names = {t.name for t in config["configurable"].get("client_tools", [])}
 
     last_msg = state["messages"][-1]
-    results = []
-    state_updates: dict[str, Any] = {}
+    print(f"[Graph:Tools] Processing non-client tool calls from {len(last_msg.tool_calls)} call(s)")
+    results = await execute_non_client_tools(
+        last_msg.tool_calls,
+        server_tool_map,
+        client_tool_names,
+        write_todos_tool=write_todos,
+        log_prefix="[Graph:Tools]",
+    )
+    return {"messages": results} if results else {}
 
-    print(f"[Graph:Tools] Processing {len(last_msg.tool_calls)} tool call(s)")
 
-    for tc in last_msg.tool_calls:
-        if tc["name"] == "write_todos":
-            cmd = write_todos.invoke(tc)
-            todos = cmd.update["todos"]
-            state_updates["todos"] = todos
-            results.extend(cmd.update["messages"])
-            summary = " | ".join(f"[{t['status']}] {t['content']}" for t in todos)
-            print(f"[Graph:Tools]   Todo Tool: write_todos -> {len(todos)} item(s): {summary}")
-        elif tc["name"] in server_tool_map:
-            print(f"[Graph:Tools]   Server Tool: {tc['name']}")
-            tool = server_tool_map[tc["name"]]
-            try:
-                res = await tool.ainvoke(tc["args"])
-                print(f"[Graph:Tools]   Result: {str(res)[:100]}...")
-                results.append(ToolMessage(tool_call_id=tc["id"], content=str(res)))
-            except Exception as e:
-                print(f"[Graph:Tools]   ERROR: {str(e)}")
-                results.append(ToolMessage(tool_call_id=tc["id"], content=f"Error: {str(e)}"))
-        elif tc["name"] in client_tool_names:
-            print(f"[Graph:Tools]   Client Tool PAUSE: {tc['name']}")
-            tool_result = interrupt({
-                "type": "client_tool_call",
-                "name": tc["name"],
-                "args": tc["args"],
-                "id": tc["id"]
-            })
-            print(f"[Graph:Tools]   Client Tool RESUME: {tc['name']} -> {str(tool_result)[:100]}...")
-            results.append(ToolMessage(tool_call_id=tc["id"], content=str(tool_result)))
-        else:
-            available = sorted(set(server_tool_map) | client_tool_names)
-            results.append(ToolMessage(tool_call_id=tc["id"],
-                content=f"Error: Unknown tool '{tc['name']}'. Available tools: {', '.join(available)}"))
-
-    return {"messages": results, **state_updates}
+def client_tools_node(state: AgentState, config):
+    """Pause via LangGraph interrupt() for each client tool call in the latest AI turn."""
+    client_tool_names = {t.name for t in config["configurable"].get("client_tools", [])}
+    ai_msg = latest_ai_message_with_tools(state["messages"])
+    if ai_msg is None:
+        return {}
+    results = execute_client_tools_via_interrupt(
+        ai_msg.tool_calls,
+        client_tool_names,
+        log_prefix="[Graph:Tools]",
+    )
+    return {"messages": results} if results else {}
 
 # --- 3. Build Graph ---
 
@@ -205,16 +176,42 @@ def route_agent(state: AgentState, config):
     last_msg = state["messages"][-1]
     if not last_msg.tool_calls:
         return END
-    return "tools"
+    client_tool_names = {t.name for t in config["configurable"].get("client_tools", [])}
+    has_non_client, has_client = classify_tool_calls(last_msg.tool_calls, client_tool_names)
+    if has_non_client:
+        return "server_tools"
+    if has_client:
+        return "client_tools"
+    return END
+
+
+def route_after_server_tools(state: AgentState, config):
+    """After server tools finish, run client tools if the triggering AI message had any."""
+    ai_msg = latest_ai_message_with_tools(state["messages"])
+    if ai_msg is None:
+        return "agent"
+    client_tool_names = {t.name for t in config["configurable"].get("client_tools", [])}
+    _, has_client = classify_tool_calls(ai_msg.tool_calls, client_tool_names)
+    return "client_tools" if has_client else "agent"
+
 
 workflow = StateGraph(AgentState)
 
 workflow.add_node("agent", agent_node, retry_policy=LLM_RETRY_POLICY)
-workflow.add_node("tools", tool_node)
+workflow.add_node("server_tools", server_tools_node)
+workflow.add_node("client_tools", client_tools_node)
 
 workflow.add_edge(START, "agent")
-workflow.add_conditional_edges("agent", route_agent)
-workflow.add_edge("tools", "agent")
+workflow.add_conditional_edges("agent", route_agent, {
+    "server_tools": "server_tools",
+    "client_tools": "client_tools",
+    END: END,
+})
+workflow.add_conditional_edges("server_tools", route_after_server_tools, {
+    "client_tools": "client_tools",
+    "agent": "agent",
+})
+workflow.add_edge("client_tools", "agent")
 
 # Global Checkpointer (In-memory for now)
 checkpointer = MemorySaver()
@@ -352,19 +349,6 @@ def remove_thinking_tags(text: str, enabled: bool = True) -> str:
     return text.strip()
 
 
-def convert_messages(messages: list[Message]) -> list[BaseMessage]:
-    """Convert API messages to LangChain message format."""
-    result = []
-    for msg in messages:
-        if msg.role == "system":
-            result.append(SystemMessage(content=msg.content))
-        elif msg.role == "user":
-            result.append(HumanMessage(content=msg.content))
-        elif msg.role == "assistant":
-            result.append(AIMessage(content=msg.content))
-    return result
-
-
 def _log_conversation_length(messages: list[BaseMessage], prefix: str = "[agent]") -> None:
     """Log a breakdown of message types in the conversation."""
     counts: dict[str, int] = {}
@@ -414,20 +398,6 @@ def has_assistant_messages(messages: list[Message]) -> bool:
 
 # --- 6. stream_chat (Simple Chat, No Tools) ---
 
-async def chat_complete(
-    model: BaseChatModel,
-    messages: list[Message],
-    filter_thinking: bool = True,
-    llm_timeout: int = 60,
-) -> dict[str, Any]:
-    """Non-streaming chat - returns complete response at once."""
-    lc_messages = convert_messages(messages)
-    response = await ainvoke_with_timeout(model, lc_messages, llm_timeout, label="Chat")
-    text = extract_text_from_content(response.content)
-    content = remove_thinking_tags(text, enabled=filter_thinking)
-    return {"content": content, "finish_reason": get_stop_reason(response)}
-
-
 async def stream_chat(
     model: BaseChatModel,
     messages: list[Message],
@@ -474,7 +444,7 @@ async def stream_chat(
         # Store the user message(s) immediately — before any further prompt
         # augmentation that could throw, so a failure never leaves start_turn()'s
         # counter increment without a matching stored message (a "phantom turn").
-        new_user_msgs = convert_messages(messages)
+        new_user_msgs = to_langchain_messages(messages)
         for msg in new_user_msgs:
             if isinstance(msg, HumanMessage):
                 conversation_store.add_user_message(conversation_id, turn, msg, "chat")
@@ -497,7 +467,7 @@ async def stream_chat(
         messages_to_use = inject_system_prompt_if_needed(
             messages, language, generate_chat_system_prompt
         )
-        lc_messages = convert_messages(messages_to_use)
+        lc_messages = to_langchain_messages(messages_to_use)
         if document_content and lc_messages and isinstance(lc_messages[0], SystemMessage):
             lc_messages[0] = SystemMessage(
                 content=inject_document(lc_messages[0].content, document_content)
@@ -508,34 +478,6 @@ async def stream_chat(
     # Trim to fit context window
     model_name = get_model_name(model)
     lc_messages = trim_to_fit(lc_messages, model_name, max_context_tokens)
-
-    if not ENABLE_STREAM:
-        print("[stream_chat] Non-streaming mode enabled")
-        try:
-            response = await ainvoke_with_timeout(model, lc_messages, llm_timeout, label="Chat")
-        except Exception:
-            if use_store:
-                conversation_store.rollback_response(conversation_id, turn)
-            raise
-        text = extract_text_from_content(response.content)
-        content = remove_thinking_tags(text, enabled=filter_thinking)
-        if use_store:
-            conversation_store.add_public_response(
-                conversation_id, turn, "chat", "chat",
-                AIMessage(content=content),
-            )
-        yield {"event": "text", "data": {"content": content}}
-        usage = pricing.usage_details_from_message(response)
-        cost = pricing.compute_cost(
-            model,
-            input_tokens=usage["input_tokens"],
-            output_tokens=usage["output_tokens"],
-            cache_read_input_tokens=usage["cache_read_input_tokens"] or 0,
-            cache_creation_input_tokens=usage["cache_creation_input_tokens"] or 0,
-            lc_messages=lc_messages, output_text=content,
-        ) or pricing.unknown_cost(model)
-        yield {"event": "done", "data": {"finish_reason": get_stop_reason(response), "cost": cost}}
-        return
 
     think_router = ThinkingRouter(enabled=filter_thinking)
     accumulated_content = ""
@@ -563,13 +505,9 @@ async def stream_chat(
                 text_chunk = extract_text_from_content(chunk.content)
 
                 if text_chunk:
-                    if accumulated_content and text_chunk.startswith(accumulated_content):
-                        delta = text_chunk[len(accumulated_content):]
-                    else:
-                        delta = text_chunk
-                    accumulated_content = text_chunk
+                    accumulated_content += text_chunk
 
-                    for event_type, content in think_router.process(delta):
+                    for event_type, content in think_router.process(text_chunk):
                         if content:
                             yield {"event": event_type, "data": {"content": content}}
 
@@ -596,21 +534,9 @@ async def stream_chat(
             AIMessage(content=final_text),
         )
 
-    in_tok = final_usage.get("input_tokens") if final_usage else None
-    out_tok = final_usage.get("output_tokens") if final_usage else None
-    cache_read, cache_creation = (
-        pricing._extract_cache_tokens_from_usage_metadata(final_usage)
-        if isinstance(final_usage, dict)
-        else (0, 0)
+    cost = pricing.cost_from_usage(
+        model, final_usage, lc_messages=lc_messages, output_text=accumulated_content,
     )
-    cost = pricing.compute_cost(
-        model,
-        input_tokens=in_tok,
-        output_tokens=out_tok,
-        cache_read_input_tokens=cache_read,
-        cache_creation_input_tokens=cache_creation,
-        lc_messages=lc_messages, output_text=accumulated_content,
-    ) or pricing.unknown_cost(model)
     yield {"event": "done", "data": {"finish_reason": final_stop_reason or "unknown", "cost": cost}}
 
 
@@ -655,6 +581,113 @@ def _store_single_agent_results(store, conversation_id, turn, config, pre_turn_c
     )
 
 
+def _cleanup_agent_session(session_id: str) -> None:
+    """Release per-session tracking state and in-memory checkpointer entries."""
+    _emitted_ai_msg_id.pop(session_id, None)
+    _session_usage.pop(session_id, None)
+    if hasattr(checkpointer, "delete_thread"):
+        checkpointer.delete_thread(session_id)
+
+
+async def _run_agent_graph(
+    graph_input: Any,
+    *,
+    model: BaseChatModel,
+    session_id: str,
+    server_tools: list,
+    client_tools: list,
+    max_context_tokens: int,
+    llm_timeout: int,
+    recursion_limit: int,
+    filter_thinking: bool,
+    conversation_store: "ConversationStore | None",
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Drive the single-agent LangGraph for both initial runs and client-tool resumes."""
+    config = {
+        "configurable": {
+            "thread_id": session_id,
+            "model": model,
+            "server_tools": server_tools,
+            "client_tools": client_tools,
+            "max_context_tokens": max_context_tokens,
+            "llm_timeout": llm_timeout,
+        },
+        "recursion_limit": recursion_limit,
+    }
+
+    think_router = ThinkingRouter(enabled=filter_thinking)
+    all_tool_names = {t.name for t in server_tools} | {t.name for t in client_tools}
+    paused_for_interrupt = False
+
+    try:
+        event_stream = graph.astream_events(graph_input, config=config, version="v2")
+
+        text_emitted = False
+        async for sse_event in _process_graph_stream(event_stream, think_router, all_tool_names):
+            if sse_event.get("event") == "text":
+                text_emitted = True
+            yield sse_event
+
+        snapshot = graph.get_state(config)
+        if snapshot.tasks and snapshot.tasks[0].interrupts:
+            paused_for_interrupt = True
+            interrupt_data = snapshot.tasks[0].interrupts[0].value
+
+            # Emit agent text before tool_call — de-duplicated so the same
+            # AIMessage text is never sent twice across resume cycles.
+            if not text_emitted:
+                text_event = _emit_text_if_new(session_id, snapshot, filter_thinking)
+                if text_event:
+                    yield text_event
+            else:
+                _mark_ai_msg_emitted(session_id, snapshot)
+
+            for ev in build_interrupt_sse_events(session_id, interrupt_data):
+                yield ev
+        else:
+            # No interrupt = agent is done
+            if not text_emitted:
+                final_msg = _last_ai_message(snapshot.values.get("messages", []))
+                if final_msg:
+                    content = extract_text_from_content(final_msg.content)
+                    if content:
+                        content = remove_thinking_tags(content, filter_thinking)
+                    if content:
+                        yield {"event": "text", "data": {"content": content}}
+
+            if conversation_store:
+                mapping = conversation_store.lookup_thread(session_id)
+                if mapping:
+                    _store_single_agent_results(
+                        conversation_store,
+                        mapping.conversation_id,
+                        mapping.turn,
+                        config,
+                        mapping.pre_turn_message_count,
+                    )
+                    conversation_store.unregister_thread(session_id)
+
+            usage = _session_usage.pop(session_id, {})
+            final_msgs = snapshot.values.get("messages", [])
+            cost = pricing.cost_from_usage(
+                model, usage, lc_messages=final_msgs, output_text=_last_ai_text(final_msgs),
+            )
+            last_ai_msg = _last_ai_message(final_msgs)
+            finish_reason = get_stop_reason(last_ai_msg) if last_ai_msg else "unknown"
+            yield {"event": "done", "data": {"finish_reason": finish_reason, "cost": cost}}
+
+    except Exception as e:
+        if conversation_store:
+            mapping = conversation_store.lookup_thread(session_id)
+            if mapping:
+                conversation_store.rollback_response(mapping.conversation_id, mapping.turn)
+                conversation_store.unregister_thread(session_id)
+        yield {"event": "error", "data": {"error": str(e)}}
+    finally:
+        if not paused_for_interrupt:
+            _cleanup_agent_session(session_id)
+
+
 # --- 8. Exported Functions (API Hooks) ---
 
 async def stream_agent(
@@ -665,7 +698,6 @@ async def stream_agent(
     llm_timeout: int,
     recursion_limit: int,
     client_tools: list | None = None,
-    tool_names: list[str] | None = None,
     filter_thinking: bool = True,
     language: str | None = None,
     additional_system_prompt: str | None = None,
@@ -682,7 +714,6 @@ async def stream_agent(
     """
     from ..prompts.system_prompts import generate_agent_system_prompt, inject_behavior
 
-    # Log model info at entry point
     model_name = get_model_name(model)
     print(f"[stream_agent] Starting with model: {type(model).__name__} (model_name: {model_name})")
 
@@ -692,11 +723,10 @@ async def stream_agent(
     if enable_todos:
         tools = list(tools) + [write_todos]
 
-    all_tools = list(tools) + list(client_tools or [])
+    resolved_client_tools = list(client_tools or [])
+    all_tools = list(tools) + resolved_client_tools
 
     use_store = bool(conversation_id and conversation_store)
-    turn = None
-    pre_turn_count = 0
 
     if use_store:
         assert conversation_id is not None and conversation_store is not None
@@ -704,11 +734,8 @@ async def stream_agent(
         session_id = str(uuid.uuid4())
         print(f"[agent] Conversation store turn {turn}, internal thread: {session_id}")
 
-        # Get consigliere history (public + consigliere tool interactions)
         history = conversation_store.get_history_for_consigliere(conversation_id)
 
-        # Determine system prompt
-        system_content = None
         if language:
             system_content = generate_agent_system_prompt(language, tools=all_tools, enable_todos=enable_todos)
             conversation_store.set_system_prompt(conversation_id, system_content)
@@ -719,145 +746,45 @@ async def stream_agent(
         else:
             system_content = conversation_store.get_system_prompt(conversation_id)
 
-        # Store the user message(s) immediately — before any further prompt
-        # augmentation that could throw, so a failure never leaves start_turn()'s
-        # counter increment without a matching stored message (a "phantom turn").
-        new_user_msgs = convert_messages(messages)
+        # Store user message(s) immediately so a failure never leaves a phantom turn.
+        new_user_msgs = to_langchain_messages(messages)
         for msg in new_user_msgs:
             if isinstance(msg, HumanMessage):
                 conversation_store.add_user_message(conversation_id, turn, msg, "agent")
         yield {"event": "turn", "data": {"turn": turn}}
 
-        # Inject behavioral instructions after identity paragraph
         if system_content and isinstance(system_content, str):
             system_content = inject_behavior(system_content, additional_system_prompt)
 
-        # Build message list: system prompt + consigliere history + new user message
         lc_messages = []
         if system_content:
             lc_messages.append(SystemMessage(content=system_content))
         lc_messages += history
         lc_messages += new_user_msgs
 
-        pre_turn_count = len(lc_messages)
-        conversation_store.register_thread(session_id, conversation_id, turn, pre_turn_count)
+        conversation_store.register_thread(session_id, conversation_id, turn, len(lc_messages))
     else:
-        # Fallback: no store (dev / standalone mode)
         session_id = thread_id or str(uuid.uuid4())
         _gen = lambda lang: generate_agent_system_prompt(lang, tools=all_tools, enable_todos=enable_todos)
-        messages_to_use = inject_system_prompt_if_needed(
-            messages, language, _gen
-        )
-        lc_messages = convert_messages(messages_to_use)
+        messages_to_use = inject_system_prompt_if_needed(messages, language, _gen)
+        lc_messages = to_langchain_messages(messages_to_use)
 
     _log_conversation_length(lc_messages, prefix="[agent] Sending")
+    print(f"[stream_agent] Tools: {len(tools)} server + {len(resolved_client_tools)} client = {len(all_tools)} total | server: {[t.name for t in tools]} | client: {[t.name for t in resolved_client_tools]}")
 
-    config = {
-        "configurable": {
-            "thread_id": session_id,
-            "model": model,
-            "server_tools": tools,
-            "client_tools": client_tools or [],
-            "max_context_tokens": max_context_tokens,
-            "llm_timeout": llm_timeout,
-        },
-        "recursion_limit": recursion_limit
-    }
-
-    print(f"[stream_agent] Tools: {len(tools)} server + {len(client_tools or [])} client = {len(tools) + len(client_tools or [])} total | server: {[t.name for t in tools]} | client: {[t.name for t in (client_tools or [])]}")
-
-    think_router = ThinkingRouter(enabled=filter_thinking)
-    all_tool_names = {t.name for t in tools} | {t.name for t in (client_tools or [])}
-
-    try:
-        event_stream = graph.astream_events(
-            {"messages": lc_messages},
-            config=config,
-            version="v2"
-        )
-
-        text_emitted = False
-        async for sse_event in _process_graph_stream(event_stream, think_router, all_tool_names):
-            if sse_event.get("event") == "text":
-                text_emitted = True
-            yield sse_event
-
-        # Check for Interrupts (Client Tool Calls)
-        snapshot = graph.get_state(config)
-        if snapshot.tasks and snapshot.tasks[0].interrupts:
-            interrupt_data = snapshot.tasks[0].interrupts[0].value
-
-            # Emit agent text before tool_call (non-streaming fallback)
-            if not text_emitted:
-                text_event = _emit_text_if_new(session_id, snapshot, filter_thinking)
-                if text_event:
-                    yield text_event
-            else:
-                # Text was already streamed — record the AIMessage id so
-                # resume_agent() won't re-emit it on subsequent resumes.
-                _mark_ai_msg_emitted(session_id, snapshot)
-
-            yield {
-                "event": "tool_call",
-                "data": {
-                    "name": interrupt_data["name"],
-                    "args": interrupt_data["args"]
-                }
-            }
-
-            yield {
-                "event": "client_tool_call",
-                "data": {
-                    "session_id": session_id,
-                    "tool_calls": [{
-                        "name": interrupt_data["name"],
-                        "args": interrupt_data["args"],
-                        "call_id": interrupt_data["id"]
-                    }]
-                }
-            }
-        else:
-            # NO interrupt = agent is done
-            # Emit final response if streaming didn't already
-            if not text_emitted:
-                final_msg = _last_ai_message(snapshot.values.get("messages", []))
-
-                if final_msg:
-                    content = extract_text_from_content(final_msg.content)
-                    if content:
-                        content = remove_thinking_tags(content, filter_thinking)
-                    if content:
-                        yield {"event": "text", "data": {"content": content}}
-
-            if use_store:
-                _store_single_agent_results(
-                    conversation_store, conversation_id, turn, config, pre_turn_count
-                )
-                conversation_store.unregister_thread(session_id)
-            _emitted_ai_msg_id.pop(session_id, None)
-            usage = _session_usage.pop(session_id, {})
-            final_msgs = snapshot.values.get("messages", [])
-            cost = pricing.compute_cost(
-                model,
-                input_tokens=usage.get("input_tokens"),
-                output_tokens=usage.get("output_tokens"),
-                cache_read_input_tokens=usage.get("cache_read_input_tokens", 0),
-                cache_creation_input_tokens=usage.get("cache_creation_input_tokens", 0),
-                lc_messages=final_msgs,
-                output_text=_last_ai_text(final_msgs),
-            ) or pricing.unknown_cost(model)
-            last_ai_msg = _last_ai_message(final_msgs)
-            finish_reason = get_stop_reason(last_ai_msg) if last_ai_msg else "unknown"
-            yield {"event": "done", "data": {"finish_reason": finish_reason, "cost": cost}}
-
-    except Exception as e:
-        if use_store:
-            assert conversation_id is not None and conversation_store is not None and turn is not None
-            conversation_store.rollback_response(conversation_id, turn)
-            conversation_store.unregister_thread(session_id)
-        _emitted_ai_msg_id.pop(session_id, None)
-        _session_usage.pop(session_id, None)
-        yield {"event": "error", "data": {"error": str(e)}}
+    async for event in _run_agent_graph(
+        {"messages": lc_messages},
+        model=model,
+        session_id=session_id,
+        server_tools=tools,
+        client_tools=resolved_client_tools,
+        max_context_tokens=max_context_tokens,
+        llm_timeout=llm_timeout,
+        recursion_limit=recursion_limit,
+        filter_thinking=filter_thinking,
+        conversation_store=conversation_store if use_store else None,
+    ):
+        yield event
 
 
 async def resume_agent(
@@ -874,124 +801,23 @@ async def resume_agent(
     enable_todos: bool = False,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Entry point for resuming a paused agent."""
-
     # Rebuild the same opt-in TodoWrite capability -- tools are rebuilt fresh
-    # from the request on every resume, so without this a follow-up
-    # write_todos call would hit the "Unknown tool" error path.
+    # from the request on every resume.
     if enable_todos:
         server_tools = list(server_tools) + [write_todos]
 
-    config = {
-        "configurable": {
-            "thread_id": session_id,
-            "model": model,
-            "server_tools": server_tools,
-            "client_tools": client_tools,
-            "max_context_tokens": max_context_tokens,
-            "llm_timeout": llm_timeout,
-        },
-        "recursion_limit": recursion_limit
-    }
-
-    think_router = ThinkingRouter(enabled=filter_thinking)
-    all_tool_names = {t.name for t in server_tools} | {t.name for t in client_tools}
     result_str = tool_results[0]["result"]
 
-    try:
-        event_stream = graph.astream_events(
-            Command(resume=result_str),
-            config=config,
-            version="v2"
-        )
-
-        text_emitted = False
-        async for sse_event in _process_graph_stream(event_stream, think_router, all_tool_names):
-            if sse_event.get("event") == "text":
-                text_emitted = True
-            yield sse_event
-
-        snapshot = graph.get_state(config)
-        if snapshot.tasks and snapshot.tasks[0].interrupts:
-            interrupt_data = snapshot.tasks[0].interrupts[0].value
-
-            # Emit agent text before tool_call — de-duplicated so the same
-            # AIMessage text is never sent twice across resume cycles.
-            if not text_emitted:
-                text_event = _emit_text_if_new(session_id, snapshot, filter_thinking)
-                if text_event:
-                    yield text_event
-            else:
-                _mark_ai_msg_emitted(session_id, snapshot)
-
-            yield {
-                "event": "tool_call",
-                "data": {
-                    "name": interrupt_data["name"],
-                    "args": interrupt_data["args"]
-                }
-            }
-
-            yield {
-                "event": "client_tool_call",
-                "data": {
-                    "session_id": session_id,
-                    "tool_calls": [{
-                        "name": interrupt_data["name"],
-                        "args": interrupt_data["args"],
-                        "call_id": interrupt_data["id"]
-                    }]
-                }
-            }
-        else:
-            # NO interrupt = agent is done
-            # Emit final response explicitly if streaming didn't
-            if not text_emitted:
-                final_msg = _last_ai_message(snapshot.values.get("messages", []))
-
-                if final_msg:
-                    content = extract_text_from_content(final_msg.content)
-                    if content:
-                        content = remove_thinking_tags(content, filter_thinking)
-                    if content:
-                        yield {"event": "text", "data": {"content": content}}
-
-            # Store results if conversation store is active
-            if conversation_store:
-                mapping = conversation_store.lookup_thread(session_id)
-                if mapping:
-                    _store_single_agent_results(
-                        conversation_store, mapping.conversation_id,
-                        mapping.turn, config, mapping.pre_turn_message_count,
-                    )
-                    conversation_store.unregister_thread(session_id)
-            _emitted_ai_msg_id.pop(session_id, None)
-            usage = _session_usage.pop(session_id, {})
-            final_msgs = snapshot.values.get("messages", [])
-            cost = pricing.compute_cost(
-                model,
-                input_tokens=usage.get("input_tokens"),
-                output_tokens=usage.get("output_tokens"),
-                cache_read_input_tokens=usage.get("cache_read_input_tokens", 0),
-                cache_creation_input_tokens=usage.get("cache_creation_input_tokens", 0),
-                lc_messages=final_msgs,
-                output_text=_last_ai_text(final_msgs),
-            ) or pricing.unknown_cost(model)
-            last_ai_msg = _last_ai_message(final_msgs)
-            finish_reason = get_stop_reason(last_ai_msg) if last_ai_msg else "unknown"
-            yield {"event": "done", "data": {"finish_reason": finish_reason, "cost": cost}}
-
-    except Exception as e:
-        if conversation_store:
-            mapping = conversation_store.lookup_thread(session_id)
-            if mapping:
-                conversation_store.rollback_response(mapping.conversation_id, mapping.turn)
-                conversation_store.unregister_thread(session_id)
-        _emitted_ai_msg_id.pop(session_id, None)
-        _session_usage.pop(session_id, None)
-        yield {"event": "error", "data": {"error": str(e)}}
-
-def get_session_info(session_id: str):
-    """Stub to satisfy legacy main.py calls if needed."""
-    # In LangGraph, we don't need to look up tool names separately 
-    # as we re-pass them from main.py, but this prevents import errors.
-    return type('obj', (object,), {'tool_names': []})
+    async for event in _run_agent_graph(
+        Command(resume=result_str),
+        model=model,
+        session_id=session_id,
+        server_tools=server_tools,
+        client_tools=client_tools,
+        max_context_tokens=max_context_tokens,
+        llm_timeout=llm_timeout,
+        recursion_limit=recursion_limit,
+        filter_thinking=filter_thinking,
+        conversation_store=conversation_store,
+    ):
+        yield event

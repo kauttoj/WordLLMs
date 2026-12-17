@@ -1,11 +1,6 @@
-import re
-import sys
-import json
-import pickle
+import time
 import uuid
 import asyncio
-from datetime import datetime
-from pathlib import Path
 from typing import Any, AsyncGenerator, Annotated, Literal, List, TypedDict, Dict
 from pydantic import BaseModel, Field, ConfigDict
 
@@ -13,40 +8,32 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, ToolMe
 from langchain_core.language_models.chat_models import BaseChatModel
 from langgraph.graph import StateGraph, END, START
 from langgraph.graph.message import add_messages
-from langgraph.types import interrupt, Command
+from langgraph.types import Command
 from langgraph.checkpoint.memory import MemorySaver
 
-# Import ThinkingRouter and utilities from agents
-try:
-    from .utils import extract_text_from_content
-    from .context import trim_to_fit
-    from .llm_retry import invoke_with_timeout, ainvoke_with_timeout, LLM_RETRY_POLICY
-    from ..providers.base import bind_tools_compat, get_model_name, get_provider, with_structured_output_compat
-    from ..prompts.system_prompts import (
-        generate_multiagent_expert_prompt,
-        generate_multiagent_synthesizer_prompt,
-        format_expert_responses_message,
-        generate_multiagent_overseer_prompt,
-        generate_multiagent_overseer_final_prompt,
-        inject_behavior,
-    )
-    from ..schemas import to_langchain_messages
-    from .. import pricing
-except ImportError:
-    from agents.utils import extract_text_from_content
-    from agents.context import trim_to_fit
-    from agents.llm_retry import invoke_with_timeout, ainvoke_with_timeout, LLM_RETRY_POLICY
-    from providers.base import bind_tools_compat, get_model_name, get_provider, with_structured_output_compat
-    from prompts.system_prompts import (
-        generate_multiagent_expert_prompt,
-        generate_multiagent_synthesizer_prompt,
-        format_expert_responses_message,
-        generate_multiagent_overseer_prompt,
-        generate_multiagent_overseer_final_prompt,
-        inject_behavior,
-    )
-    from schemas import to_langchain_messages
-    import pricing
+from .utils import (
+    build_interrupt_sse_events,
+    classify_tool_calls,
+    execute_client_tools_via_interrupt,
+    execute_non_client_tools,
+    execute_server_tool,
+    extract_text_from_content,
+    get_stop_reason,
+    latest_ai_message_with_tools,
+)
+from .context import trim_to_fit
+from .llm_retry import invoke_with_timeout, ainvoke_with_timeout, LLM_RETRY_POLICY
+from ..providers.base import bind_tools_compat, get_model_name, get_provider, with_structured_output_compat
+from ..prompts.system_prompts import (
+    generate_multiagent_expert_prompt,
+    generate_multiagent_synthesizer_prompt,
+    format_expert_responses_message,
+    generate_multiagent_overseer_prompt,
+    generate_multiagent_overseer_final_prompt,
+    inject_behavior,
+)
+from ..schemas import to_langchain_messages
+from .. import pricing
 
 # Max retries when an expert LLM returns empty content (transient provider quirk)
 MAX_EMPTY_RETRIES = 2
@@ -124,24 +111,9 @@ class ToolBroker:
         self._pending_futures.clear()
         self._pending_requests.clear()
 
-def _parse_expert_tags(text: str) -> "ExpertOutput | None":
-    """Try to parse <public>...</public> and <private>...</private> tags from text.
-
-    Returns ExpertOutput if both tags are found and public is non-empty, None otherwise.
-    """
-    public_match = re.search(r'<public>(.*?)</public>', text, re.DOTALL)
-    private_match = re.search(r'<private>(.*?)</private>', text, re.DOTALL)
-    if not public_match or not private_match:
-        return None
-    public_response = public_match.group(1).strip()
-    private_memory = private_match.group(1).strip()
-    if not public_response:
-        return None
-    return ExpertOutput(public_response=public_response, private_memory=private_memory)
-
-def merge_parallel_responses(existing: Dict[str, str], updates: Dict[str, str]) -> Dict[str, str]:
-    """Merge expert responses instead of replacing the entire dict."""
-    return {**existing, **updates}
+def _merge_dicts(existing: Dict[str, str], updates: Dict[str, str]) -> Dict[str, str]:
+    """Merge dict updates instead of replacing the entire dict."""
+    return {**(existing or {}), **(updates or {})}
 
 # --- Provider-aware combined tools + structured output binding ---
 
@@ -164,52 +136,6 @@ def _strip_additional_properties(schema: dict) -> dict:
     return schema
 
 
-def _dump_empty_content_debug(messages, response, model, tools, label: str):
-    """Save a pickle file with full LLM call context when empty content is received.
-
-    The pickle contains everything needed to reproduce the call:
-    messages, response, model class/name, tool names, and metadata.
-    """
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    dump_dir = Path(__file__).resolve().parent.parent / "data" / "debug_dumps"
-    dump_dir.mkdir(parents=True, exist_ok=True)
-    path = dump_dir / f"empty_content_{label}_{ts}.pkl"
-    model_name = get_model_name(model)
-    payload = {
-        "timestamp": datetime.now().isoformat(),
-        "label": label,
-        "model_class": model.__class__.__name__,
-        "model_name": model_name,
-        "tool_names": [t.name for t in tools],
-        "messages": messages,
-        "response": response,
-        "response_content": response.content,
-        "response_metadata": getattr(response, 'response_metadata', {}),
-        "stop_reason": _get_stop_reason(response),
-    }
-    try:
-        with open(path, "wb") as f:
-            pickle.dump(payload, f)
-        print(f"[MultiAgent:CollabExpert]   Debug dump saved: {path}")
-    except Exception as exc:
-        print(f"[MultiAgent:CollabExpert]   Failed to save debug dump: {exc}")
-
-
-def _get_stop_reason(response) -> str:
-    """Extract stop/finish reason from response metadata (provider-agnostic).
-
-    Anthropic uses 'stop_reason', OpenAI/Gemini/Groq use 'finish_reason'.
-    Returns 'unknown' if metadata is missing or has no recognized key.
-    """
-    try:
-        meta = getattr(response, 'response_metadata', None)
-        if not isinstance(meta, dict):
-            return 'unknown'
-        return meta.get('stop_reason') or meta.get('finish_reason') or 'unknown'
-    except Exception:
-        return 'unknown'
-
-
 def bind_tools_and_schema(model: BaseChatModel, tools: list, schema: type[BaseModel]):
     """Bind both tools AND structured output to a model in a single call.
 
@@ -221,15 +147,6 @@ def bind_tools_and_schema(model: BaseChatModel, tools: list, schema: type[BaseMo
     everywhere. litellm.drop_params=True strips response_format for providers that
     don't support it; litellm internally translates to provider-native equivalents
     (Anthropic tool-use schema, Gemini response_schema) where supported.
-
-    Legacy path: same unified call still works because legacy ChatOpenAI accepts
-    response_format directly; legacy ChatAnthropic / ChatGoogleGenerativeAI ignore
-    response_format silently (langchain dispatches it as a no-op kwarg for
-    non-OpenAI subclasses) — for those providers we previously bound
-    output_config/generation_config explicitly. The legacy path predates this
-    refactor and may produce un-constrained output for non-OpenAI providers when
-    the env flag is OFF; this is acceptable because Phase A only validates the
-    NEW (litellm) path.
     """
     json_schema = schema.model_json_schema()
     provider = get_provider(model)
@@ -282,11 +199,11 @@ class MultiAgentState(TypedDict):
     additional_system_prompt: str
 
     # State for Parallel Mode
-    parallel_responses: Annotated[Dict[str, str], merge_parallel_responses]  # { "Expert_1": "response text..." }
+    parallel_responses: Annotated[Dict[str, str], _merge_dicts]  # { "Expert_1": "response text..." }
 
     # State for Collaborative Mode
     current_expert_index: int  # Pointer to which expert is acting
-    expert_memories: Dict[str, str]  # { "0": "memory...", "1": "..." } keys are str(index)
+    expert_memories: Annotated[Dict[str, str], _merge_dicts]  # { "0": "memory...", "1": "..." } keys are str(index)
 
     # Whether experts receive cross-turn conversation history
     expert_full_history: bool
@@ -315,14 +232,7 @@ def _append_cost(model: BaseChatModel, response) -> dict | None:
     Falls back to pricing.unknown_cost(model) when usage can't be determined,
     so the caller always gets a non-None payload to attach to its bubble.
     """
-    usage = pricing.usage_details_from_message(response)
-    return pricing.compute_cost(
-        model,
-        input_tokens=usage["input_tokens"],
-        output_tokens=usage["output_tokens"],
-        cache_read_input_tokens=usage["cache_read_input_tokens"] or 0,
-        cache_creation_input_tokens=usage["cache_creation_input_tokens"] or 0,
-    ) or pricing.unknown_cost(model)
+    return pricing.cost_from_usage(model, pricing.usage_details_from_message(response))
 
 
 def _record_cost(model: BaseChatModel, response) -> dict | None:
@@ -338,8 +248,18 @@ def _record_cost(model: BaseChatModel, response) -> dict | None:
     return cost
 
 
-def get_llm_timeout(config: dict) -> int:
-    return config["configurable"]["llm_timeout"]
+def get_llm_timeout(config: dict, role: str | None = None, index: int = 0) -> int:
+    """Retrieve per-role LLM timeout, falling back to the request-wide llm_timeout."""
+    cfg = config["configurable"]
+    if role == "expert":
+        per_expert = cfg.get("expert_llm_timeouts")
+        if per_expert and index < len(per_expert):
+            return per_expert[index]
+    elif role == "overseer" and "overseer_llm_timeout" in cfg:
+        return cfg["overseer_llm_timeout"]
+    elif role == "synthesizer" and "synthesizer_llm_timeout" in cfg:
+        return cfg["synthesizer_llm_timeout"]
+    return cfg["llm_timeout"]
 
 def get_max_context_tokens(config: dict, role: str, index: int = 0) -> int:
     """Helper to retrieve per-role max_context_tokens from runtime config."""
@@ -385,30 +305,8 @@ def _get_current_expert_tool_chain(messages: List[BaseMessage]) -> List[BaseMess
         chain.insert(0, msg)
     return chain
 
-# def _adapt_collab_history_for_expert(
-#         messages: List[BaseMessage], 
-#         current_agent_name: str, 
-#         convert_own: bool = False) -> List[BaseMessage]:
-#     """Convert other agents' AIMessages to HumanMessages for role alternation.
+_HISTORY_SEP = "\n\n" + "─" * 6 + "\n\n"
 
-#     LLM APIs (Gemini, Claude) require or expect alternating user/model turns.
-#     Consecutive model-role messages degrade tool-calling behavior (Gemini) or
-#     cause outright rejection (Claude). This converts other agents' AIMessages
-#     to HumanMessages while keeping the current agent's own messages as AIMessages.
-
-#     When convert_own=True, ALL AIMessages are converted (including the current
-#     agent's own). Used by Overseer/FinalAnswer nodes whose own prior decisions
-#     are feedback context, not assistant continuations.
-#     """
-#     result = []
-#     for msg in messages:
-#         if isinstance(msg, AIMessage) and (msg.name != current_agent_name or convert_own):
-#             display_name = msg.name
-#             content = f"[message from {display_name}]\n{msg.content}"
-#             result.append(HumanMessage(content=content, name=msg.name))
-#         else:
-#             result.append(msg)
-#     return result
 
 def _merge_human_content(left, right, separator: str):
     """Safely concatenate two HumanMessage contents (str or multimodal block list)."""
@@ -417,6 +315,16 @@ def _merge_human_content(left, right, separator: str):
     left_blocks = [{"type": "text", "text": left}] if isinstance(left, str) else list(left)
     right_blocks = [{"type": "text", "text": right}] if isinstance(right, str) else list(right)
     return left_blocks + [{"type": "text", "text": separator}] + right_blocks
+
+
+def _join_histories(prefix: List[BaseMessage], current: List[BaseMessage]) -> List[BaseMessage]:
+    """Join prior cross-turn history with current-turn messages, merging adjacent HumanMessages safely."""
+    if (prefix and current
+            and isinstance(prefix[-1], HumanMessage)
+            and isinstance(current[0], HumanMessage)):
+        merged = HumanMessage(content=_merge_human_content(prefix[-1].content, current[0].content, _HISTORY_SEP))
+        return list(prefix[:-1]) + [merged] + list(current[1:])
+    return list(prefix) + list(current)
 
 
 def _adapt_collab_history_for_expert(
@@ -552,193 +460,175 @@ def _get_synthesizer_context(messages: List[BaseMessage]) -> tuple[List[BaseMess
 
 # -- Shared Tools Nodes --
 
-async def tool_node(state: MultiAgentState, config):
-    """Handles ALL tool calls from the last AI message.
-
-    Server tools execute inline. Client tools interrupt for frontend
-    execution via Office.js.
-
-    Async on purpose: MCP tools are coroutine-only StructuredTools and cannot
-    be driven from a sync node (see chat_agent.tool_node).
-    """
-    last_msg = state["messages"][-1]
-
+def _resolve_tool_role(state: MultiAgentState) -> str:
     caller = state.get("last_tool_caller")
     if caller not in ("expert", "synthesizer", "overseer"):
         raise ValueError(f"tool_node: unknown last_tool_caller {caller!r}")
-    role = "expert" if caller == "expert" else "supervisor"
+    return "expert" if caller == "expert" else "supervisor"
 
+
+def _client_tool_names_for_role(config: dict, role: str) -> set[str]:
+    return {t.name for t in (config["configurable"][f"{role}_client_tools"] or [])}
+
+
+async def server_tools_node(state: MultiAgentState, config):
+    """Execute non-client tool calls (server/MCP, unknown) in one checkpointed step.
+
+    Separated from client_tools_node so server/MCP tools never re-run when
+    LangGraph restarts client_tools_node after an interrupt() resume.
+    """
+    last_msg = state["messages"][-1]
+    role = _resolve_tool_role(state)
     server_tool_map = {t.name: t for t in (config["configurable"][f"{role}_server_tools"] or [])}
-    all_client_tool_names = {t.name for t in (config["configurable"][f"{role}_client_tools"] or [])}
+    client_tool_names = _client_tool_names_for_role(config, role)
 
-    print(f"[MultiAgent:Tools] Processing {len(last_msg.tool_calls)} tool call(s)")
+    print(f"[MultiAgent:Tools] Processing non-client calls from {len(last_msg.tool_calls)} call(s)")
     print(f"[MultiAgent:Tools]   Mode: {state['mode']}, Caller: {state.get('last_tool_caller', 'unknown')}")
 
-    results = []
-    for tc in last_msg.tool_calls:
-        if tc["name"] in server_tool_map:
-            print(f"[MultiAgent:Tools]   Server Tool: {tc['name']}")
-            try:
-                res = await server_tool_map[tc["name"]].ainvoke(tc["args"])
-                print(f"[MultiAgent:Tools]   Result: {str(res)[:100]}...")
-                results.append(ToolMessage(tool_call_id=tc["id"], content=str(res)))
-            except Exception as e:
-                print(f"[MultiAgent:Tools]   ERROR: {str(e)}")
-                results.append(ToolMessage(tool_call_id=tc["id"], content=f"Error: {str(e)}"))
-        elif tc["name"] in all_client_tool_names:
-            print(f"[MultiAgent:Tools]   Client Tool PAUSE: {tc['name']}")
-            tool_result_data = interrupt({
-                "type": "client_tool_call",
-                "name": tc["name"],
-                "args": tc["args"],
-                "id": tc["id"]
-            })
-            print(f"[MultiAgent:Tools]   Client Tool RESUME: {tc['name']} -> {str(tool_result_data)[:100]}...")
-            results.append(ToolMessage(tool_call_id=tc["id"], content=str(tool_result_data)))
-        else:
-            available = sorted(set(server_tool_map) | all_client_tool_names)
-            print(f"[MultiAgent:Tools]   WARNING: Unknown tool '{tc['name']}'")
-            results.append(ToolMessage(tool_call_id=tc["id"],
-                content=f"Error: Unknown tool '{tc['name']}'. Available tools: {', '.join(available)}"))
+    results = await execute_non_client_tools(
+        last_msg.tool_calls,
+        server_tool_map,
+        client_tool_names,
+        log_prefix="[MultiAgent:Tools]",
+    )
+    return {"messages": results} if results else {}
 
-    return {"messages": results}
+
+def client_tools_node(state: MultiAgentState, config):
+    """Pause via LangGraph interrupt() for each client tool call in the latest AI turn."""
+    role = _resolve_tool_role(state)
+    client_tool_names = _client_tool_names_for_role(config, role)
+    ai_msg = latest_ai_message_with_tools(state["messages"])
+    if ai_msg is None:
+        return {}
+    results = execute_client_tools_via_interrupt(
+        ai_msg.tool_calls,
+        client_tool_names,
+        log_prefix="[MultiAgent:Tools]",
+    )
+    return {"messages": results} if results else {}
 
 # -- Parallel Mode Nodes --
 
-def parallel_expert_node(state: MultiAgentState, config):
-    """Runs a single expert for parallel mode."""
+def _build_parallel_expert_messages(
+    expert_name: str,
+    idx: int,
+    total_experts: int,
+    language: str,
+    tools: list,
+    additional_system_prompt: str,
+    expert_full_history: bool,
+    cross_turn_history: list[BaseMessage],
+    user_messages: list[BaseMessage],
+    model_name: str,
+    max_context_tokens: int,
+    extra_chain: list[BaseMessage] | None = None,
+) -> list[BaseMessage]:
+    """Build and trim the full message stack for a parallel-mode expert."""
+    system_prompt = generate_multiagent_expert_prompt(
+        expert_name, total_experts, 1, "", "parallel", language,
+        tools=tools,
+    )
+    system_prompt = inject_behavior(system_prompt, additional_system_prompt or None)
+
+    if expert_full_history:
+        cross_turn_public = _get_collab_public_history(cross_turn_history)
+        system_prompt += "\n\nConversation history from prior turns is included for context. The most recent user message is your current task."
+        history = _join_histories(cross_turn_public, user_messages)
+    else:
+        history = list(user_messages)
+
+    messages = [SystemMessage(content=system_prompt)] + history + (extra_chain or [])
+    return trim_to_fit(messages, model_name, max_context_tokens)
+
+
+def _run_sequential_parallel_expert(
+    state: MultiAgentState,
+    config: dict,
+    *,
+    include_tool_chain: bool,
+    log_tag: str,
+) -> dict[str, Any]:
+    """Shared implementation for parallel_expert_node and parallel_tool_post_processing_node."""
     idx = state["current_expert_index"]
     model = get_model(config, "expert", idx)
     tools = get_tools_list(config, "expert")
-
     expert_name = f"Expert_{idx+1}"
     total_experts = len(config["configurable"]["expert_models"])
-
     model_name = get_model_name(model)
-    print(f"[MultiAgent:ParallelExpert] Starting {expert_name} ({idx+1}/{total_experts})")
-    print(f"[MultiAgent:ParallelExpert]   Model: {model.__class__.__name__} (model_name: {model_name})")
-    print(f"[MultiAgent:ParallelExpert]   Tools: {[t.name for t in tools]}")
 
-    # Experts are stateless across tasks: only see current user query
+    print(f"[{log_tag}] Running {expert_name} ({idx+1}/{total_experts})")
+    print(f"[{log_tag}]   Model: {model.__class__.__name__} (model_name: {model_name})")
+
     user_messages = [m for m in state["messages"] if isinstance(m, HumanMessage)]
-    print(f"[MultiAgent:ParallelExpert]   User messages: {len(user_messages)}")
+    extra_chain = _get_current_expert_tool_chain(state["messages"]) if include_tool_chain else None
 
-    system_prompt = generate_multiagent_expert_prompt(
-        expert_name, idx, total_experts, 1, False, "", "parallel", state["language"],
-        tools=get_tools_list(config, "expert"),
+    messages = _build_parallel_expert_messages(
+        expert_name=expert_name,
+        idx=idx,
+        total_experts=total_experts,
+        language=state["language"],
+        tools=tools,
+        additional_system_prompt=state.get("additional_system_prompt", ""),
+        expert_full_history=state.get("expert_full_history", False),
+        cross_turn_history=state.get("cross_turn_history", []),
+        user_messages=user_messages,
+        model_name=model_name,
+        max_context_tokens=get_max_context_tokens(config, "expert", idx),
+        extra_chain=extra_chain,
     )
-    system_prompt = inject_behavior(system_prompt, state.get("additional_system_prompt", "") or None)
 
-    # Inject public-only cross-turn history if enabled
-    if state.get("expert_full_history", False):
-        cross_turn_public = _get_collab_public_history(state.get("cross_turn_history", []))
-        print(f"[MultiAgent:ParallelExpert]   Cross-turn history: {len(cross_turn_public)} messages")
-        system_prompt += "\n\nConversation history from prior turns is included for context. The most recent user message is your current task."
-        sep = "\n\n" + "─" * 6 + "\n\n"
-        if (cross_turn_public and user_messages
-                and isinstance(cross_turn_public[-1], HumanMessage)
-                and isinstance(user_messages[0], HumanMessage)):
-            merged = HumanMessage(content=cross_turn_public[-1].content + sep + user_messages[0].content)
-            history = cross_turn_public[:-1] + [merged] + user_messages[1:]
-        else:
-            history = cross_turn_public + user_messages
-    else:
-        history = user_messages
-
-    messages = [SystemMessage(content=system_prompt)] + history
-
-    # Trim to fit context window
-    max_ctx = get_max_context_tokens(config, "expert", idx)
-    messages = trim_to_fit(messages, model_name, max_ctx)
-
-    print(f"[MultiAgent:ParallelExpert]   Invoking model...")
     model_with_tools = bind_tools_compat(model, tools)
-    response = invoke_with_timeout(model_with_tools, messages, get_llm_timeout(config), label=expert_name)
-    _record_cost(model, response)
+    label = f"{expert_name}:PostProcess" if include_tool_chain else expert_name
+    timeout = get_llm_timeout(config, "expert", idx)
+    attempt_costs: list[dict | None] = []
+    response = None
+    content_text = ""
 
-    # If tool calls, add to history temporarily for execution
-    if response.tool_calls:
-        print(f"[MultiAgent:ParallelExpert]   Response has {len(response.tool_calls)} tool call(s): {[tc['name'] for tc in response.tool_calls]}")
-        return {
-            "messages": [response],
-            "last_tool_caller": "expert"
-        }
+    for empty_attempt in range(MAX_EMPTY_RETRIES + 1):
+        response = invoke_with_timeout(model_with_tools, messages, timeout, label=label)
+        attempt_costs.append(_record_cost(model, response))
+        if response.tool_calls:
+            response.response_metadata["wordllms_cost"] = pricing.aggregate_costs(attempt_costs)
+            print(f"[{log_tag}]   Response has {len(response.tool_calls)} tool call(s): {[tc['name'] for tc in response.tool_calls]}")
+            return {
+                "messages": [response],
+                "last_tool_caller": "expert",
+            }
+        content_text = extract_text_from_content(response.content)
+        if content_text:
+            break
+        if empty_attempt < MAX_EMPTY_RETRIES:
+            print(f"[{log_tag}]   WARNING: Empty response from {expert_name} (attempt {empty_attempt+1}/{MAX_EMPTY_RETRIES+1}), retrying...")
+        elif include_tool_chain:
+            content_text = "(Expert provided tool results but no final summary.)"
+        else:
+            raise RuntimeError(
+                f"{expert_name} returned an empty response after {MAX_EMPTY_RETRIES + 1} attempt(s) "
+                f"(stop_reason={get_stop_reason(response)})."
+            )
 
-    # Text response: Store in separate dict
-    content_text = extract_text_from_content(response.content)
-    print(f"[MultiAgent:ParallelExpert]   Response text: {content_text[:100]}...")
+    response.response_metadata["wordllms_cost"] = pricing.aggregate_costs(attempt_costs)
+    print(f"[{log_tag}]   Response text: {content_text[:100]}...")
     return {
         "messages": [response],
         "parallel_responses": {expert_name: content_text},
         "current_expert_index": idx + 1,
     }
 
-def parallel_tool_post_processing_node(state: MultiAgentState, config):
-    """Refines tool output in parallel mode."""
-    idx = state["current_expert_index"]
-    model = get_model(config, "expert", idx)
-    tools = get_tools_list(config, "expert")
 
-    expert_name = f"Expert_{idx+1}"
-    total_experts = len(config["configurable"]["expert_models"])
-
-    model_name = get_model_name(model)
-    print(f"[MultiAgent:ParallelPostProcess] Post-processing for {expert_name}")
-    print(f"[MultiAgent:ParallelPostProcess]   Model: {model.__class__.__name__} (model_name: {model_name})")
-
-    system_prompt = generate_multiagent_expert_prompt(
-        expert_name, idx, total_experts, 1, False, "", "parallel", state["language"],
-        tools=get_tools_list(config, "expert"),
+def parallel_expert_node(state: MultiAgentState, config):
+    """Runs a single expert for parallel mode."""
+    return _run_sequential_parallel_expert(
+        state, config, include_tool_chain=False, log_tag="MultiAgent:ParallelExpert"
     )
 
-    # Experts are stateless across tasks: user messages + own tool chain only
-    user_messages = [m for m in state["messages"] if isinstance(m, HumanMessage)]
-    expert_tool_chain = _get_current_expert_tool_chain(state["messages"])
 
-    # Inject public-only cross-turn history if enabled
-    if state.get("expert_full_history", False):
-        cross_turn_public = _get_collab_public_history(state.get("cross_turn_history", []))
-        system_prompt += "\n\nConversation history from prior turns is included for context. The most recent user message is your current task."
-        sep = "\n\n" + "─" * 6 + "\n\n"
-        if (cross_turn_public and user_messages
-                and isinstance(cross_turn_public[-1], HumanMessage)
-                and isinstance(user_messages[0], HumanMessage)):
-            merged = HumanMessage(content=cross_turn_public[-1].content + sep + user_messages[0].content)
-            history = cross_turn_public[:-1] + [merged] + user_messages[1:]
-        else:
-            history = cross_turn_public + user_messages
-    else:
-        history = user_messages
-
-    messages = [SystemMessage(content=system_prompt)] + history + expert_tool_chain
-    print(f"[MultiAgent:ParallelPostProcess]   Message history: {_format_message_counts(messages)}")
-
-    # Trim to fit context window
-    max_ctx = get_max_context_tokens(config, "expert", idx)
-    messages = trim_to_fit(messages, model_name, max_ctx)
-
-    print(f"[MultiAgent:ParallelPostProcess]   Invoking model for refinement...")
-    model_with_tools = bind_tools_compat(model, tools)
-    response = invoke_with_timeout(model_with_tools, messages, get_llm_timeout(config), label=f"{expert_name}:PostProcess")
-    _record_cost(model, response)
-
-    # If more tool calls, track caller for routing
-    if response.tool_calls:
-        print(f"[MultiAgent:ParallelPostProcess]   Response has {len(response.tool_calls)} more tool call(s): {[tc['name'] for tc in response.tool_calls]}")
-        return {
-            "messages": [response],
-            "last_tool_caller": "expert"
-        }
-
-    # Text response: finalize expert output
-    content_text = extract_text_from_content(response.content)
-    print(f"[MultiAgent:ParallelPostProcess]   Final response: {content_text[:100]}...")
-    print(f"[MultiAgent:ParallelPostProcess]   Moving to next expert (index {idx+1})")
-    return {
-        "messages": [response],
-        "parallel_responses": {expert_name: content_text},
-        "current_expert_index": idx + 1
-    }
+def parallel_tool_post_processing_node(state: MultiAgentState, config):
+    """Refines tool output in parallel mode."""
+    return _run_sequential_parallel_expert(
+        state, config, include_tool_chain=True, log_tag="MultiAgent:ParallelPostProcess"
+    )
 
 # -- Async Parallel Expert Execution (outside LangGraph) --
 
@@ -776,30 +666,19 @@ async def _run_single_expert_async(
         print(f"[MultiAgent:AsyncExpert] Starting {expert_name} ({idx+1}/{total_experts})")
         print(f"[MultiAgent:AsyncExpert]   Model: {model.__class__.__name__} ({model_name})")
 
-        # Build system prompt (same as parallel_expert_node)
-        system_prompt = generate_multiagent_expert_prompt(
-            expert_name, idx, total_experts, 1, False, "", "parallel", language,
+        messages = _build_parallel_expert_messages(
+            expert_name=expert_name,
+            idx=idx,
+            total_experts=total_experts,
+            language=language,
             tools=all_tools,
+            additional_system_prompt=additional_system_prompt,
+            expert_full_history=expert_full_history,
+            cross_turn_history=cross_turn_history,
+            user_messages=user_messages,
+            model_name=model_name,
+            max_context_tokens=max_context_tokens,
         )
-        system_prompt = inject_behavior(system_prompt, additional_system_prompt or None)
-
-        # Build message history (same logic as parallel_expert_node)
-        if expert_full_history:
-            cross_turn_public = _get_collab_public_history(cross_turn_history)
-            system_prompt += "\n\nConversation history from prior turns is included for context. The most recent user message is your current task."
-            sep = "\n\n" + "─" * 6 + "\n\n"
-            if (cross_turn_public and user_messages
-                    and isinstance(cross_turn_public[-1], HumanMessage)
-                    and isinstance(user_messages[0], HumanMessage)):
-                merged = HumanMessage(content=cross_turn_public[-1].content + sep + user_messages[0].content)
-                history = cross_turn_public[:-1] + [merged] + user_messages[1:]
-            else:
-                history = cross_turn_public + user_messages
-        else:
-            history = list(user_messages)
-
-        messages = [SystemMessage(content=system_prompt)] + history
-        messages = trim_to_fit(messages, model_name, max_context_tokens)
 
         # Bind ALL tools (same as sequential mode)
         if all_tools:
@@ -827,30 +706,23 @@ async def _run_single_expert_async(
                 broker.expert_completed()
                 return expert_name, content_text, tool_events, pricing.aggregate_costs(expert_costs)
 
-            # Process tool calls
+            # Process tool calls (emit events, run server tools concurrently, broker client tools)
             print(f"[MultiAgent:AsyncExpert]   {expert_name} tool calls: {[tc['name'] for tc in response.tool_calls]}")
-            tool_results = []
             for tc in response.tool_calls:
                 tool_events.append({
                     "event": "tool_call",
                     "data": {"name": tc["name"], "args": tc["args"], "speaker": expert_name}
                 })
 
-                if tc["name"] in server_tool_map:
-                    # Server tool: execute inline
-                    try:
-                        res = await server_tool_map[tc["name"]].ainvoke(tc["args"])
-                        result_str = str(res)
-                    except Exception as e:
-                        result_str = f"Error: {str(e)}"
-                    tool_results.append(ToolMessage(tool_call_id=tc["id"], content=result_str))
-                elif tc["name"] in client_tool_names:
-                    # Client tool: suspend on broker future
+            tool_results = await execute_non_client_tools(
+                response.tool_calls,
+                server_tool_map,
+                client_tool_names,
+                log_prefix=f"[MultiAgent:AsyncExpert:{expert_name}]",
+            )
+            for tc in response.tool_calls:
+                if tc["name"] in client_tool_names:
                     result_str = await broker.request_client_tool(expert_name, tc)
-                    tool_results.append(ToolMessage(tool_call_id=tc["id"], content=result_str))
-                else:
-                    available = sorted(set(server_tool_map) | client_tool_names)
-                    result_str = f"Error: Unknown tool '{tc['name']}'. Available tools: {', '.join(available)}"
                     tool_results.append(ToolMessage(tool_call_id=tc["id"], content=result_str))
 
             messages.append(response)
@@ -858,7 +730,7 @@ async def _run_single_expert_async(
 
         raise TimeoutError(f"{expert_name} exceeded max tool rounds ({max_tool_rounds})")
 
-    except Exception:
+    except BaseException:
         broker.expert_completed()
         raise
 
@@ -887,22 +759,14 @@ def synthesizer_node(state: MultiAgentState, config):
 
     # Merge expert responses into last HumanMessage (the user query)
     # Same pattern as collaborative: consecutive HumanMessages get merged
-    sep = "\n\n" + "─" * 6 + "\n\n"
     if conv_history and isinstance(conv_history[-1], HumanMessage):
         conv_history[-1] = HumanMessage(
-            content=_merge_human_content(conv_history[-1].content, expert_text, sep)
+            content=_merge_human_content(conv_history[-1].content, expert_text, _HISTORY_SEP)
         )
     else:
         conv_history.append(HumanMessage(content=expert_text))
 
-    # Cross-turn boundary merge (same as overseer_node / final_answer_node)
-    if (cross_turn and conv_history
-            and isinstance(cross_turn[-1], HumanMessage)
-            and isinstance(conv_history[0], HumanMessage)):
-        merged = HumanMessage(content=_merge_human_content(cross_turn[-1].content, conv_history[0].content, sep))
-        history = cross_turn[:-1] + [merged] + conv_history[1:]
-    else:
-        history = cross_turn + conv_history
+    history = _join_histories(cross_turn, conv_history)
 
     messages = [SystemMessage(content=prompt)] + history + synth_tool_chain
 
@@ -912,7 +776,7 @@ def synthesizer_node(state: MultiAgentState, config):
 
     print(f"[MultiAgent:Synthesizer]   Invoking model...")
     model_with_tools = bind_tools_compat(model, tools)
-    response = invoke_with_timeout(model_with_tools, messages, get_llm_timeout(config), label="Synthesizer")
+    response = invoke_with_timeout(model_with_tools, messages, get_llm_timeout(config, "synthesizer"), label="Synthesizer")
     _record_cost(model, response)
 
     # Tag the synthesizer response
@@ -935,36 +799,29 @@ def synthesizer_node(state: MultiAgentState, config):
 def collab_expert_node(state: MultiAgentState, config):
     """Runs the current expert in the collaborative cycle.
 
-    Combined mode (default): Binds both tools AND structured output (ExpertOutput)
-    on a single LLM call. When the model calls tools, the structured output
-    constraint doesn't apply. When the model responds with text (no tool calls),
-    the response is JSON conforming to ExpertOutput.
-
-    Legacy mode: Binds tools only (no structured output). Free-text responses
-    are parsed inline for <public>/<private> XML tags. If parsing fails, a cheap
-    formatter model extracts the structured output.
+    Binds both tools AND structured output (ExpertOutput) on a single LLM call.
+    When the model calls tools, the structured output constraint doesn't apply.
+    When the model responds with text (no tool calls), the response is JSON
+    conforming to ExpertOutput.
     """
     idx = state["current_expert_index"]
     model = get_model(config, "expert", idx)
     tools = get_tools_list(config, "expert")
-    legacy_mode = config["configurable"].get("legacy_mode", False)
 
     expert_name = f"Expert_{idx+1}"
     total_experts = len(config["configurable"]["expert_models"])
     memory = state["expert_memories"].get(str(idx), "")
 
     model_name = get_model_name(model)
-    mode_label = "legacy" if legacy_mode else "combined"
-    print(f"[MultiAgent:CollabExpert] Starting {expert_name} ({idx+1}/{total_experts}) [{mode_label}]")
+    print(f"[MultiAgent:CollabExpert] Starting {expert_name} ({idx+1}/{total_experts})")
     print(f"[MultiAgent:CollabExpert]   Round: {state['current_round']}/{state['max_rounds']}")
     print(f"[MultiAgent:CollabExpert]   Model: {model.__class__.__name__} (model_name: {model_name})")
     print(f"[MultiAgent:CollabExpert]   Tools: {[t.name for t in tools]}")
     print(f"[MultiAgent:CollabExpert]   Memory: {memory[:50] if memory else 'None'}...")
 
     system_prompt = generate_multiagent_expert_prompt(
-        expert_name, idx, total_experts, state["current_round"],
-        True, memory, "collaborative", state["language"],
-        legacy_mode=legacy_mode,
+        expert_name, total_experts, state["current_round"],
+        memory, "collaborative", state["language"],
         tools=tools,
     )
     system_prompt = inject_behavior(system_prompt, state.get("additional_system_prompt", "") or None)
@@ -979,14 +836,7 @@ def collab_expert_node(state: MultiAgentState, config):
         cross_turn_public = _get_collab_public_history(state.get("cross_turn_history", []))
         print(f"[MultiAgent:CollabExpert]   Cross-turn history: {len(cross_turn_public)} messages")
         system_prompt += "\n\nConversation history from prior turns is included for context. The most recent user message is your current task."
-        sep = "\n\n" + "─" * 6 + "\n\n"
-        if (cross_turn_public and public_history
-                and isinstance(cross_turn_public[-1], HumanMessage)
-                and isinstance(public_history[0], HumanMessage)):
-            merged = HumanMessage(content=_merge_human_content(cross_turn_public[-1].content, public_history[0].content, sep))
-            history = cross_turn_public[:-1] + [merged] + public_history[1:]
-        else:
-            history = cross_turn_public + public_history
+        history = _join_histories(cross_turn_public, public_history)
     else:
         history = public_history
 
@@ -997,157 +847,59 @@ def collab_expert_node(state: MultiAgentState, config):
     max_ctx = get_max_context_tokens(config, "expert", idx)
     messages = trim_to_fit(messages, model_name, max_ctx)
 
-    if legacy_mode:
-        # Legacy mode Step 1: tools only, no structured output
-        print(f"[MultiAgent:CollabExpert]   Invoking model (tools only, legacy mode)...")
-        if tools:
-            bound_model = bind_tools_compat(model, tools)
+    print(f"[MultiAgent:CollabExpert]   Invoking model (tools + structured output)...")
+    bound_model = bind_tools_and_schema(model, tools, ExpertOutput)
+    expert_costs: list[dict | None] = []
+    for empty_attempt in range(MAX_EMPTY_RETRIES + 1):
+        response = invoke_with_timeout(bound_model, messages, get_llm_timeout(config, "expert", idx), label=expert_name)
+        expert_costs.append(_record_cost(model, response))
+        print(f"[MultiAgent:CollabExpert]   Stop reason: {get_stop_reason(response)}")
+
+        # Tag message with expert name
+        response.name = expert_name
+
+        # Tool calls: route to tool execution (structured output doesn't apply)
+        if response.tool_calls:
+            response.response_metadata["wordllms_cost"] = pricing.aggregate_costs(expert_costs)
+            print(f"[MultiAgent:CollabExpert]   Response has {len(response.tool_calls)} tool call(s): {[tc['name'] for tc in response.tool_calls]}")
+            return {
+                "messages": [response],
+                "last_tool_caller": "expert"
+            }
+
+        # Text response: parse structured JSON output
+        raw_json = extract_text_from_content(response.content)
+        if raw_json:
+            print(f"[MultiAgent:CollabExpert]   Raw JSON response: {raw_json[:200]}...")
+            break
+
+        # Empty content — retry or raise
+        if empty_attempt < MAX_EMPTY_RETRIES:
+            print(f"[MultiAgent:CollabExpert]   WARNING: Empty content (attempt {empty_attempt+1}/{MAX_EMPTY_RETRIES+1}), retrying...")
         else:
-            bound_model = model
-        expert_cost = None
-        for empty_attempt in range(MAX_EMPTY_RETRIES + 1):
-            response = invoke_with_timeout(bound_model, messages, get_llm_timeout(config), label=expert_name)
-            expert_cost = _record_cost(model, response)
-            print(f"[MultiAgent:CollabExpert]   Stop reason: {_get_stop_reason(response)}")
-            response.name = expert_name
+            print(f"[MultiAgent:CollabExpert]   ERROR: Empty text extracted from response")
+            print(f"[MultiAgent:CollabExpert]   response.content type={type(response.content).__name__}, repr={repr(response.content)[:500]}")
+            print(f"[MultiAgent:CollabExpert]   response_metadata: {response.response_metadata}")
+            raise ValueError(f"{expert_name} returned empty content (no text to parse as JSON) after {MAX_EMPTY_RETRIES+1} attempts. stop_reason={get_stop_reason(response)}, content type={type(response.content).__name__}, repr={repr(response.content)[:500]}")
+    expert_cost = pricing.aggregate_costs(expert_costs)
+    output = ExpertOutput.model_validate_json(raw_json)
 
-            if response.tool_calls:
-                print(f"[MultiAgent:CollabExpert]   Response has {len(response.tool_calls)} tool call(s): {[tc['name'] for tc in response.tool_calls]}")
-                return {
-                    "messages": [response],
-                    "last_tool_caller": "expert"
-                }
+    print(f"[MultiAgent:CollabExpert]   Public response: {output.public_response[:200]}...")
+    print(f"[MultiAgent:CollabExpert]   Private memory: {output.private_memory[:100]}...")
 
-            # Free text: try inline tag parsing, then formatter fallback
-            content_text = extract_text_from_content(response.content)
-            if content_text:
-                print(f"[MultiAgent:CollabExpert]   Free text response (legacy): {content_text[:200]}...")
-                break
+    # Create XML-tagged message for shared history
+    public_content = f"<{expert_name}>\n{output.public_response}\n</{expert_name}>"
+    public_msg = AIMessage(content=public_content, name=expert_name)
+    public_msg.response_metadata["wordllms_cost"] = expert_cost
 
-            # Empty content — retry or raise
-            if empty_attempt < MAX_EMPTY_RETRIES:
-                print(f"[MultiAgent:CollabExpert]   WARNING: Empty content (attempt {empty_attempt+1}/{MAX_EMPTY_RETRIES+1}), retrying...")
-            else:
-                _dump_empty_content_debug(messages, response, model, tools, expert_name)
-                raise ValueError(f"{expert_name} returned empty content in legacy mode after {MAX_EMPTY_RETRIES+1} attempts. stop_reason={_get_stop_reason(response)}, content type={type(response.content).__name__}, repr={repr(response.content)[:500]}")
+    next_idx = idx + 1
+    print(f"[MultiAgent:CollabExpert]   Moving to next expert (index {next_idx})")
 
-        # Step A: Try parsing <public>/<private> XML tags
-        output = _parse_expert_tags(content_text)
-
-        if output is None:
-            # Step B: Tags not found — use cheap formatter model
-            print(f"[MultiAgent:CollabExpert]   Tag parsing failed, using formatter model...")
-            formatter_model_obj = config["configurable"].get("formatter_model")
-            if formatter_model_obj is None:
-                raise ValueError(
-                    f"{expert_name} response did not contain valid <public>/<private> tags "
-                    f"and no formatter model is configured. Configure a Formatter Model in "
-                    f"Settings -> Multi-Agent. Response preview: {content_text[:300]}"
-                )
-            formatter_model_name = get_model_name(formatter_model_obj)
-            print(f"[MultiAgent:CollabExpert]   Formatter: {formatter_model_obj.__class__.__name__} ({formatter_model_name})")
-
-            # include_raw=True is required to recover usage_metadata from the raw AIMessage
-            # for cost accounting — do not "simplify" this back to a bare parsed object.
-            structured_formatter = with_structured_output_compat(
-                formatter_model_obj, ExpertOutput, include_raw=True
-            )
-            format_messages = [HumanMessage(content=(
-                f"Extract the public response and private notes from the text below.\n"
-                f"- public_response: The expert's analysis and recommendations (visible to others)\n"
-                f"- private_memory: Brief personal notes to carry over to the next round (not shared)\n\n"
-                f"---\n\n"
-                f"{content_text}\n"
-            ))]
-            formatted = invoke_with_timeout(
-                structured_formatter, format_messages, get_llm_timeout(config), label=f"{expert_name}_formatter"
-            )
-            formatter_cost = _record_cost(formatter_model_obj, formatted["raw"])
-            # Same-bubble merge: this expert turn cost two LLM calls (the expert
-            # itself + the formatter fallback), both billed to one public bubble.
-            expert_cost = pricing.aggregate_costs([expert_cost, formatter_cost])
-            output = formatted["parsed"]
-            if output is None:
-                raise ValueError(
-                    f"{expert_name} formatter model failed to parse a valid ExpertOutput "
-                    f"(parsing_error={formatted['parsing_error']!r}). Configure a different "
-                    f"Formatter Model in Settings -> Multi-Agent. Raw response preview: "
-                    f"{extract_text_from_content(formatted['raw'].content)[:300]}"
-                )
-            print(f"[MultiAgent:CollabExpert]   Formatter extracted - Public: {output.public_response[:200]}...")
-            print(f"[MultiAgent:CollabExpert]   Formatter extracted - Memory: {output.private_memory[:100]}...")
-        else:
-            print(f"[MultiAgent:CollabExpert]   Tag parsing succeeded")
-            print(f"[MultiAgent:CollabExpert]   Public response: {output.public_response[:200]}...")
-            print(f"[MultiAgent:CollabExpert]   Private memory: {output.private_memory[:100]}...")
-
-        # Create XML-tagged message for shared history (same as combined mode)
-        public_content = f"<{expert_name}>\n{output.public_response}\n</{expert_name}>"
-        public_msg = AIMessage(content=public_content, name=expert_name)
-        public_msg.response_metadata["wordllms_cost"] = expert_cost
-
-        next_idx = idx + 1
-        print(f"[MultiAgent:CollabExpert]   Moving to next expert (index {next_idx})")
-
-        return {
-            "messages": [public_msg],
-            "expert_memories": {str(idx): output.private_memory},
-            "current_expert_index": next_idx
-        }
-    else:
-        # Combined mode: bind both tools and structured output schema on a single call
-        print(f"[MultiAgent:CollabExpert]   Invoking model (tools + structured output)...")
-        bound_model = bind_tools_and_schema(model, tools, ExpertOutput)
-        expert_cost = None
-        for empty_attempt in range(MAX_EMPTY_RETRIES + 1):
-            response = invoke_with_timeout(bound_model, messages, get_llm_timeout(config), label=expert_name)
-            expert_cost = _record_cost(model, response)
-            print(f"[MultiAgent:CollabExpert]   Stop reason: {_get_stop_reason(response)}")
-
-            # Tag message with expert name
-            response.name = expert_name
-
-            # Tool calls: route to tool execution (structured output doesn't apply)
-            if response.tool_calls:
-                print(f"[MultiAgent:CollabExpert]   Response has {len(response.tool_calls)} tool call(s): {[tc['name'] for tc in response.tool_calls]}")
-                return {
-                    "messages": [response],
-                    "last_tool_caller": "expert"
-                }
-
-            # Text response: parse structured JSON output
-            raw_json = extract_text_from_content(response.content)
-            if raw_json:
-                print(f"[MultiAgent:CollabExpert]   Raw JSON response: {raw_json[:200]}...")
-                break
-
-            # Empty content — retry or raise
-            if empty_attempt < MAX_EMPTY_RETRIES:
-                print(f"[MultiAgent:CollabExpert]   WARNING: Empty content (attempt {empty_attempt+1}/{MAX_EMPTY_RETRIES+1}), retrying...")
-            else:
-                print(f"[MultiAgent:CollabExpert]   ERROR: Empty text extracted from response")
-                print(f"[MultiAgent:CollabExpert]   response.content type={type(response.content).__name__}, repr={repr(response.content)[:500]}")
-                print(f"[MultiAgent:CollabExpert]   response_metadata: {response.response_metadata}")
-                _dump_empty_content_debug(messages, response, model, tools, expert_name)
-                raise ValueError(f"{expert_name} returned empty content (no text to parse as JSON) after {MAX_EMPTY_RETRIES+1} attempts. stop_reason={_get_stop_reason(response)}, content type={type(response.content).__name__}, repr={repr(response.content)[:500]}")
-        output = ExpertOutput.model_validate_json(raw_json)
-
-        print(f"[MultiAgent:CollabExpert]   Public response: {output.public_response[:200]}...")
-        print(f"[MultiAgent:CollabExpert]   Private memory: {output.private_memory[:100]}...")
-
-        # Create XML-tagged message for shared history
-        public_content = f"<{expert_name}>\n{output.public_response}\n</{expert_name}>"
-        public_msg = AIMessage(content=public_content, name=expert_name)
-        public_msg.response_metadata["wordllms_cost"] = expert_cost
-
-        next_idx = idx + 1
-        print(f"[MultiAgent:CollabExpert]   Moving to next expert (index {next_idx})")
-
-        return {
-            "messages": [public_msg],
-            "expert_memories": {str(idx): output.private_memory},
-            "current_expert_index": next_idx
-        }
+    return {
+        "messages": [public_msg],
+        "expert_memories": {str(idx): output.private_memory},
+        "current_expert_index": next_idx
+    }
 
 
 def overseer_node(state: MultiAgentState, config):
@@ -1168,15 +920,7 @@ def overseer_node(state: MultiAgentState, config):
     public_history = _get_collab_public_history(state["messages"])
     adapted_public = _adapt_collab_history_for_expert(public_history, "Overseer", convert_own=True)
     # Cross-turn history + public history only (no tool interactions)
-    sep = "\n\n" + "─" * 6 + "\n\n"
-    if (cross_turn and adapted_public
-            and isinstance(cross_turn[-1], HumanMessage)
-            and isinstance(adapted_public[0], HumanMessage)):
-        merged_boundary = HumanMessage(content=_merge_human_content(cross_turn[-1].content, adapted_public[0].content, sep))
-        history = cross_turn[:-1] + [merged_boundary] + adapted_public[1:]
-        print(f"[MultiAgent:Overseer] adapted cross-turn content")
-    else:
-        history = cross_turn + adapted_public
+    history = _join_histories(cross_turn, adapted_public)
     messages = [SystemMessage(content=system_prompt)] + history
 
     print(f"[MultiAgent:Overseer]   Message history: {_format_message_counts(messages)}")
@@ -1189,7 +933,7 @@ def overseer_node(state: MultiAgentState, config):
     # include_raw=True is required to recover usage_metadata from the raw AIMessage
     # for cost accounting — do not "simplify" this back to a bare parsed object.
     decider = with_structured_output_compat(model, OverseerDecision, include_raw=True)
-    decided = invoke_with_timeout(decider, messages, get_llm_timeout(config), label="Overseer")
+    decided = invoke_with_timeout(decider, messages, get_llm_timeout(config, "overseer"), label="Overseer")
     overseer_cost = _record_cost(model, decided["raw"])
     output: OverseerDecision = decided["parsed"]
     if output is None:
@@ -1239,16 +983,8 @@ def final_answer_node(state: MultiAgentState, config):
     cross_turn = state.get("cross_turn_history", [])
     public_history = _get_collab_public_history(state["messages"])    
     adapted_public = _adapt_collab_history_for_expert(public_history, "Overseer", convert_own=True)    
-    own_tool_chain = _get_current_expert_tool_chain(state["messages"])    
-    sep = "\n\n" + "─" * 6 + "\n\n"
-    if (cross_turn and adapted_public
-            and isinstance(cross_turn[-1], HumanMessage)
-            and isinstance(adapted_public[0], HumanMessage)):
-        merged_boundary = HumanMessage(content=_merge_human_content(cross_turn[-1].content, adapted_public[0].content, sep))
-        history = cross_turn[:-1] + [merged_boundary] + adapted_public[1:]
-        print(f"[MultiAgent:FinalAnswer]   Adapted cross-turn content")
-    else:
-        history = cross_turn + adapted_public
+    own_tool_chain = _get_current_expert_tool_chain(state["messages"])
+    history = _join_histories(cross_turn, adapted_public)
     messages = [SystemMessage(content=system_prompt)] + history + own_tool_chain
     print(f"[MultiAgent:FinalAnswer]   Message history: {_format_message_counts(messages)}")
 
@@ -1258,7 +994,7 @@ def final_answer_node(state: MultiAgentState, config):
 
     print(f"[MultiAgent:FinalAnswer]   Invoking model...")
     model_with_tools = bind_tools_compat(model, tools)
-    response = invoke_with_timeout(model_with_tools, messages, get_llm_timeout(config), label="FinalAnswer")
+    response = invoke_with_timeout(model_with_tools, messages, get_llm_timeout(config, "overseer"), label="FinalAnswer")
     _record_cost(model, response)
     response.name = "Overseer"
 
@@ -1276,12 +1012,21 @@ def final_answer_node(state: MultiAgentState, config):
 
 # --- 4. Routing Logic ---
 
+def _route_to_tool_node(state: MultiAgentState, config: dict, tool_calls: list) -> str:
+    """Choose server_tools (if any non-client calls) or client_tools directly."""
+    role = _resolve_tool_role(state)
+    client_tool_names = _client_tool_names_for_role(config, role)
+    has_non_client, _ = classify_tool_calls(tool_calls, client_tool_names)
+    return "server_tools" if has_non_client else "client_tools"
+
+
 def route_parallel(state: MultiAgentState, config):
     last_msg = state["messages"][-1]
 
     if isinstance(last_msg, AIMessage) and last_msg.tool_calls:
-        print(f"[MultiAgent:Route:Parallel] -> tools ({last_msg.tool_calls[0]['name']})")
-        return "tools"
+        target = _route_to_tool_node(state, config, last_msg.tool_calls)
+        print(f"[MultiAgent:Route:Parallel] -> {target} ({last_msg.tool_calls[0]['name']})")
+        return target
 
     # No tool calls: check if more experts need to run or move to synthesizer
     current_idx = state["current_expert_index"]
@@ -1298,10 +1043,11 @@ def route_collaborative(state: MultiAgentState, config):
     last_msg = state["messages"][-1]
 
     if isinstance(last_msg, AIMessage) and last_msg.tool_calls:
-        print(f"[MultiAgent:Route:Collaborative] -> tools ({last_msg.tool_calls[0]['name']})")
-        return "tools"
+        target = _route_to_tool_node(state, config, last_msg.tool_calls)
+        print(f"[MultiAgent:Route:Collaborative] -> {target} ({last_msg.tool_calls[0]['name']})")
+        return target
 
-    # Both legacy and combined: expert finished. Check if more experts remain.
+    # Expert finished. Check if more experts remain.
     current_idx = state["current_expert_index"]
     total_experts = len(config["configurable"]["expert_models"])
 
@@ -1316,26 +1062,14 @@ def route_overseer(state: MultiAgentState):
     print(f"[MultiAgent:Route:Overseer] -> {next_node}")
     return next_node
 
-def route_synthesizer(state: MultiAgentState):
-    """Route synthesizer output - check for tool calls or end."""
+def route_supervisor_tools(state: MultiAgentState, config):
+    """Route synthesizer / final_answer output - check for tool calls or end."""
     last_msg = state["messages"][-1]
-
     if isinstance(last_msg, AIMessage) and last_msg.tool_calls:
-        print(f"[MultiAgent:Route:Synthesizer] -> tools ({last_msg.tool_calls[0]['name']})")
-        return "tools"
-
-    print(f"[MultiAgent:Route:Synthesizer] -> end (no tool calls)")
-    return "end"
-
-def route_final_answer(state: MultiAgentState):
-    """Route final_answer output - check for tool calls or end."""
-    last_msg = state["messages"][-1]
-
-    if isinstance(last_msg, AIMessage) and last_msg.tool_calls:
-        print(f"[MultiAgent:Route:FinalAnswer] -> tools ({last_msg.tool_calls[0]['name']})")
-        return "tools"
-
-    print(f"[MultiAgent:Route:FinalAnswer] -> end (no tool calls)")
+        target = _route_to_tool_node(state, config, last_msg.tool_calls)
+        print(f"[MultiAgent:Route:Supervisor] -> {target} ({last_msg.tool_calls[0]['name']})")
+        return target
+    print("[MultiAgent:Route:Supervisor] -> end (no tool calls)")
     return "end"
 
 def route_start(state: MultiAgentState, config):
@@ -1373,18 +1107,30 @@ def route_after_tools(state: MultiAgentState):
         print(f"[MultiAgent:Route:AfterTools] -> collab_expert")
         return "collab_expert"
 
+
+def route_after_server_tools(state: MultiAgentState, config):
+    """After server tools finish, enter client_tools if the triggering AI message had client calls."""
+    ai_msg = latest_ai_message_with_tools(state["messages"])
+    if ai_msg is not None:
+        role = _resolve_tool_role(state)
+        client_tool_names = _client_tool_names_for_role(config, role)
+        _, has_client = classify_tool_calls(ai_msg.tool_calls, client_tool_names)
+        if has_client:
+            return "client_tools"
+    return route_after_tools(state)
+
 # --- 5. Graph Construction ---
 
-def _build_graph():
-    """Build and compile the unified multiagent graph.
+_checkpointer = MemorySaver()
 
-    Both legacy and combined collaborative modes use the same graph structure.
-    The legacy vs combined distinction is handled inside collab_expert_node.
-    """
+
+def _build_graph():
+    """Build and compile the unified multiagent graph."""
     workflow = StateGraph(MultiAgentState)
 
     # Nodes
-    workflow.add_node("tools", tool_node)
+    workflow.add_node("server_tools", server_tools_node)
+    workflow.add_node("client_tools", client_tools_node)
 
     workflow.add_node("parallel_expert", parallel_expert_node, retry_policy=LLM_RETRY_POLICY)
     workflow.add_node("parallel_post_process", parallel_tool_post_processing_node, retry_policy=LLM_RETRY_POLICY)
@@ -1401,55 +1147,60 @@ def _build_graph():
         "collab_router": "collab_expert"
     })
 
-    # Parallel
-    workflow.add_conditional_edges("parallel_expert", route_parallel, {
-        "tools": "tools",
-        "parallel_post_process": "parallel_post_process",
-        "parallel_expert": "parallel_expert",
-        "synthesizer": "synthesizer"
-    })
-    workflow.add_conditional_edges("tools", route_after_tools, {
+    after_tools_edges = {
         "parallel_post_process": "parallel_post_process",
         "collab_expert": "collab_expert",
         "synthesizer": "synthesizer",
-        "final_answer": "final_answer"
-    })
-    workflow.add_conditional_edges("parallel_post_process", route_parallel, {
-        "tools": "tools",
+        "final_answer": "final_answer",
+    }
+
+    # Parallel
+    workflow.add_conditional_edges("parallel_expert", route_parallel, {
+        "server_tools": "server_tools",
+        "client_tools": "client_tools",
         "parallel_expert": "parallel_expert",
-        "synthesizer": "synthesizer"
+        "synthesizer": "synthesizer",
     })
-    workflow.add_conditional_edges("synthesizer", route_synthesizer, {
-        "tools": "tools",
-        "end": END
+    workflow.add_conditional_edges("server_tools", route_after_server_tools, {
+        "client_tools": "client_tools",
+        **after_tools_edges,
+    })
+    workflow.add_conditional_edges("client_tools", route_after_tools, after_tools_edges)
+    workflow.add_conditional_edges("parallel_post_process", route_parallel, {
+        "server_tools": "server_tools",
+        "client_tools": "client_tools",
+        "parallel_expert": "parallel_expert",
+        "synthesizer": "synthesizer",
+    })
+    workflow.add_conditional_edges("synthesizer", route_supervisor_tools, {
+        "server_tools": "server_tools",
+        "client_tools": "client_tools",
+        "end": END,
     })
 
-    # Collaborative (unified for both legacy and combined modes)
+    # Collaborative
     workflow.add_conditional_edges("collab_expert", route_collaborative, {
-        "tools": "tools",
+        "server_tools": "server_tools",
+        "client_tools": "client_tools",
         "collab_expert": "collab_expert",
-        "overseer": "overseer"
+        "overseer": "overseer",
     })
 
     workflow.add_conditional_edges("overseer", route_overseer, {
         "final_answer": "final_answer",
         "expert_loop": "collab_expert"
     })
-    workflow.add_conditional_edges("final_answer", route_final_answer, {
-        "tools": "tools",
-        "end": END
+    workflow.add_conditional_edges("final_answer", route_supervisor_tools, {
+        "server_tools": "server_tools",
+        "client_tools": "client_tools",
+        "end": END,
     })
 
-    return workflow.compile(checkpointer=MemorySaver())
+    return workflow.compile(checkpointer=_checkpointer)
 
 
-# Single compiled graph (both legacy and combined use same structure)
+# Single compiled graph
 graph = _build_graph()
-
-
-def _get_graph(legacy: bool = False):
-    """Select the compiled graph. Now unified for both modes."""
-    return graph
 
 # --- 6. Helper: Stream Processor ---
 
@@ -1476,7 +1227,7 @@ async def _process_multiagent_stream(event_stream, valid_tool_names: set[str] | 
                 if isinstance(input_data, dict):
                     expert_idx = input_data.get("current_expert_index", 0)
                     current_speaker = f"Expert_{expert_idx + 1}"
-            elif node == "tools":
+            elif node in ("server_tools", "client_tools"):
                 if isinstance(input_data, dict):
                     caller = input_data.get("last_tool_caller", "expert")
                     if caller == "expert":
@@ -1639,6 +1390,31 @@ def _extract_consigliere_tool_interactions(config, mode: str, active_graph=None)
 # --- 7b. Async Parallel Expert Orchestration ---
 
 _parallel_session_cache: dict[str, dict] = {}
+_PARALLEL_SESSION_TTL_SECONDS = 1800.0
+
+
+def _cancel_parallel_session(session: dict) -> None:
+    """Cancel any still-running expert tasks and broker futures for a parallel session."""
+    for t in session.get("tasks", []):
+        if not t.done():
+            t.cancel()
+    broker = session.get("broker")
+    if broker is not None:
+        broker.cancel_all()
+
+
+def _expire_stale_parallel_sessions() -> None:
+    """Clean up parallel sessions that were never resumed before TTL."""
+    now = time.monotonic()
+    expired = [
+        sid for sid, sess in _parallel_session_cache.items()
+        if now - sess.get("created_at", now) > _PARALLEL_SESSION_TTL_SECONDS
+    ]
+    for sid in expired:
+        sess = _parallel_session_cache.pop(sid, None)
+        if sess is not None:
+            _cancel_parallel_session(sess)
+        _session_config_cache.pop(sid, None)
 
 
 async def _monitor_parallel_experts(
@@ -1659,6 +1435,7 @@ async def _monitor_parallel_experts(
     """
     remaining = [t for t in tasks if not t.done()]
     blocker_task: asyncio.Task | None = None
+    waiting_for_resume = False
 
     try:
         while remaining:
@@ -1703,24 +1480,21 @@ async def _monitor_parallel_experts(
                         "tool_calls": pending_reqs,
                     }
                 }
+                waiting_for_resume = True
                 yield {"event": "_need_resume", "data": {}}
                 return
 
         # All experts done
         yield {"event": "_experts_done", "data": {"parallel_responses": parallel_responses}}
 
-    except Exception:
-        # Cancel all remaining tasks on any failure
-        for t in tasks:
-            if not t.done():
-                t.cancel()
-        if blocker_task and not blocker_task.done():
-            blocker_task.cancel()
-        broker.cancel_all()
-        raise
     finally:
         if blocker_task and not blocker_task.done():
             blocker_task.cancel()
+        if not waiting_for_resume:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            broker.cancel_all()
 
 
 async def _run_parallel_experts(
@@ -1734,7 +1508,7 @@ async def _run_parallel_experts(
     cross_turn_history: list[BaseMessage],
     user_messages: list[BaseMessage],
     expert_max_context_tokens: list[int],
-    llm_timeout: int,
+    expert_llm_timeouts: list[int],
     session_id: str,
     max_tool_rounds: int,
     additional_system_prompt: str = "",
@@ -1744,6 +1518,7 @@ async def _run_parallel_experts(
     Delegates to _monitor_parallel_experts for the event loop.
     Stores session in _parallel_session_cache if client tools need interrupt.
     """
+    _expire_stale_parallel_sessions()
     broker = ToolBroker()
     for _ in range(total_experts):
         broker.register_expert()
@@ -1763,7 +1538,7 @@ async def _run_parallel_experts(
             cross_turn_history=cross_turn_history,
             user_messages=user_messages,
             max_context_tokens=expert_max_context_tokens[idx],
-            llm_timeout=llm_timeout,
+            llm_timeout=expert_llm_timeouts[idx],
             max_tool_rounds=max_tool_rounds,
             additional_system_prompt=additional_system_prompt,
         ))
@@ -1776,14 +1551,18 @@ async def _run_parallel_experts(
         "broker": broker,
         "tasks": tasks,
         "parallel_responses": parallel_responses,
+        "created_at": time.monotonic(),
     }
 
+    waiting_for_resume = False
     try:
         async for event in _monitor_parallel_experts(tasks, broker, parallel_responses, session_id):
+            if event.get("event") == "_need_resume":
+                waiting_for_resume = True
             yield event
-    except Exception:
-        _parallel_session_cache.pop(session_id, None)
-        raise
+    finally:
+        if not waiting_for_resume:
+            _parallel_session_cache.pop(session_id, None)
 
 
 async def _resume_parallel_experts(
@@ -1791,10 +1570,12 @@ async def _resume_parallel_experts(
     tool_results: list[dict],
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Resume parallel experts after frontend returns batched client tool results."""
+    _expire_stale_parallel_sessions()
     session = _parallel_session_cache.get(session_id)
     if not session:
         raise RuntimeError(f"Parallel session '{session_id}' not found (server restart?)")
 
+    session["created_at"] = time.monotonic()
     broker: ToolBroker = session["broker"]
     tasks: list[asyncio.Task] = session["tasks"]
     parallel_responses: dict[str, str] = session["parallel_responses"]
@@ -1802,18 +1583,98 @@ async def _resume_parallel_experts(
     # Resolve all pending futures
     broker.resolve_results(tool_results)
 
+    waiting_for_resume = False
     try:
         async for event in _monitor_parallel_experts(tasks, broker, parallel_responses, session_id):
+            if event.get("event") == "_need_resume":
+                waiting_for_resume = True
             yield event
-    except Exception:
-        _parallel_session_cache.pop(session_id, None)
+    except BaseException:
+        if not waiting_for_resume:
+            _parallel_session_cache.pop(session_id, None)
         raise
+
+
+def _cleanup_multiagent_session(session_id: str) -> None:
+    """Release per-session config (models/keys) and in-memory checkpointer entries."""
+    _session_config_cache.pop(session_id, None)
+    if hasattr(_checkpointer, "delete_thread"):
+        _checkpointer.delete_thread(session_id)
+
+
+def _speaker_from_state(state_values: dict) -> str | None:
+    caller = state_values.get("last_tool_caller")
+    if caller == "expert":
+        return f"Expert_{state_values.get('current_expert_index', 0) + 1}"
+    if caller == "synthesizer":
+        return "Synthesizer"
+    if caller == "overseer":
+        return "Overseer"
+    return None
+
+
+async def _drive_multiagent_graph(
+    graph_input: Any,
+    *,
+    session_id: str,
+    config: dict,
+    all_tool_names: set[str],
+    conversation_store: Any,
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Drive the multiagent LangGraph for initial runs, synthesizer handoff, and resumes."""
+    paused_for_interrupt = False
+    try:
+        event_stream = graph.astream_events(graph_input, config=config, version="v2")
+        async for sse_event in _process_multiagent_stream(event_stream, all_tool_names):
+            yield sse_event
+
+        snapshot = graph.get_state(config)
+        if snapshot.tasks and snapshot.tasks[0].interrupts:
+            paused_for_interrupt = True
+            interrupt_data = snapshot.tasks[0].interrupts[0].value
+            speaker = _speaker_from_state(snapshot.values)
+            for ev in build_interrupt_sse_events(session_id, interrupt_data, speaker=speaker):
+                yield ev
+        else:
+            if conversation_store:
+                mapping = conversation_store.lookup_thread(session_id)
+                if mapping:
+                    state_mode = snapshot.values.get("mode", "parallel")
+                    persona = "synthesizer" if state_mode == "parallel" else "overseer"
+
+                    tool_msgs = _extract_consigliere_tool_interactions(config, state_mode, graph)
+                    if tool_msgs:
+                        conversation_store.add_consigliere_messages(
+                            mapping.conversation_id, mapping.turn,
+                            persona, state_mode, tool_msgs,
+                        )
+
+                    public_response = _extract_multiagent_public_response(config, state_mode, graph)
+                    if public_response:
+                        conversation_store.add_public_response(
+                            mapping.conversation_id, mapping.turn,
+                            persona, state_mode, public_response,
+                        )
+                    conversation_store.unregister_thread(session_id)
+            # No turn-level cost here: each bubble already carries its own price
+            # via data["cost"] on the "message"/"overseer_decision" SSE events.
+            yield {"event": "done", "data": {"finish_reason": "stop"}}
+
+    except Exception as e:
+        if conversation_store:
+            mapping = conversation_store.lookup_thread(session_id)
+            if mapping:
+                conversation_store.rollback_response(mapping.conversation_id, mapping.turn)
+                conversation_store.unregister_thread(session_id)
+        yield {"event": "error", "data": {"error": str(e)}}
+    finally:
+        if not paused_for_interrupt:
+            _cleanup_multiagent_session(session_id)
 
 
 # --- 8. Exported Functions (API) ---
 
 _session_config_cache = {}
-_session_graph_cache = {}  # Maps thread_id -> compiled graph reference
 
 async def stream_multiagent(
     mode: Literal["parallel", "collaborative"],
@@ -1822,7 +1683,6 @@ async def stream_multiagent(
     synthesizer_model: BaseChatModel,
     messages: list,
     max_rounds: int,
-    use_expert_memory: bool,
     expert_server_tools: list,
     expert_client_tools: list,
     supervisor_server_tools: list,
@@ -1832,12 +1692,13 @@ async def stream_multiagent(
     overseer_max_context_tokens: int,
     synthesizer_max_context_tokens: int,
     llm_timeout: int,
+    expert_llm_timeouts: list[int] | None = None,
+    overseer_llm_timeout: int | None = None,
+    synthesizer_llm_timeout: int | None = None,
     language: str = "English",
     additional_system_prompt: str | None = None,
     conversation_id: str | None = None,
     conversation_store: Any = None,
-    legacy_mode: bool = False,
-    formatter_model: BaseChatModel | None = None,
     expert_full_history: bool = False,
     use_expert_parallelization: bool = True,
 ) -> AsyncGenerator[dict[str, Any], None]:
@@ -1846,13 +1707,10 @@ async def stream_multiagent(
     expert_model_names = [get_model_name(m) for m in expert_models]
     overseer_model_name = get_model_name(overseer_model)
     synthesizer_model_name = get_model_name(synthesizer_model)
-    active_graph = _get_graph(legacy_mode)
-    print(f"[stream_multiagent] Starting {mode} mode (legacy={legacy_mode})")
+    print(f"[stream_multiagent] Starting {mode} mode")
     print(f"[stream_multiagent]   Expert models: {[f'{type(m).__name__} ({n})' for m, n in zip(expert_models, expert_model_names)]}")
     print(f"[stream_multiagent]   Overseer: {type(overseer_model).__name__} ({overseer_model_name})")
     print(f"[stream_multiagent]   Synthesizer: {type(synthesizer_model).__name__} ({synthesizer_model_name})")
-    if formatter_model:
-        print(f"[stream_multiagent]   Formatter: {type(formatter_model).__name__} ({get_model_name(formatter_model)})")
 
     use_store = bool(conversation_id and conversation_store)
     turn = None
@@ -1874,6 +1732,10 @@ async def stream_multiagent(
 
     thread_id = str(uuid.uuid4())
 
+    resolved_expert_timeouts = expert_llm_timeouts or [llm_timeout] * len(expert_models)
+    resolved_overseer_timeout = overseer_llm_timeout if overseer_llm_timeout is not None else llm_timeout
+    resolved_synthesizer_timeout = synthesizer_llm_timeout if synthesizer_llm_timeout is not None else llm_timeout
+
     config = {
         "configurable": {
             "thread_id": thread_id,
@@ -1888,13 +1750,13 @@ async def stream_multiagent(
             "overseer_max_context_tokens": overseer_max_context_tokens,
             "synthesizer_max_context_tokens": synthesizer_max_context_tokens,
             "llm_timeout": llm_timeout,
-            "legacy_mode": legacy_mode,
-            "formatter_model": formatter_model,
+            "expert_llm_timeouts": resolved_expert_timeouts,
+            "overseer_llm_timeout": resolved_overseer_timeout,
+            "synthesizer_llm_timeout": resolved_synthesizer_timeout,
         },
         "recursion_limit": recursion_limit
     }
     _session_config_cache[thread_id] = config
-    _session_graph_cache[thread_id] = active_graph
 
     print(f"[stream_multiagent] Expert tools: {len(expert_server_tools)} server + {len(expert_client_tools)} client = {len(expert_server_tools) + len(expert_client_tools)} total | server: {[t.name for t in expert_server_tools]} | client: {[t.name for t in expert_client_tools]}")
     print(f"[stream_multiagent] Supervisor tools: {len(supervisor_server_tools)} server + {len(supervisor_client_tools)} client = {len(supervisor_server_tools) + len(supervisor_client_tools)} total | server: {[t.name for t in supervisor_server_tools]} | client: {[t.name for t in supervisor_client_tools]}")
@@ -1945,7 +1807,7 @@ async def stream_multiagent(
                 cross_turn_history=cross_turn_history,
                 user_messages=user_messages,
                 expert_max_context_tokens=expert_max_context_tokens,
-                llm_timeout=llm_timeout,
+                expert_llm_timeouts=resolved_expert_timeouts,
                 session_id=thread_id,
                 max_tool_rounds=recursion_limit,
                 additional_system_prompt=additional_system_prompt or "",
@@ -1967,7 +1829,6 @@ async def stream_multiagent(
                             "mode": mode,
                         })
                     _session_config_cache[thread_id] = config
-                    _session_graph_cache[thread_id] = active_graph
                     return
                 else:
                     yield event
@@ -1989,86 +1850,18 @@ async def stream_multiagent(
                 conversation_store.rollback_response(conversation_id, turn)
                 conversation_store.unregister_thread(thread_id)
             yield {"event": "error", "data": {"error": str(e)}}
-            _session_config_cache.pop(thread_id, None)
-            _session_graph_cache.pop(thread_id, None)
+            _cleanup_multiagent_session(thread_id)
             return
 
-    # --- LangGraph execution (sequential experts or synthesizer-only after parallel) ---
-    try:
-        event_stream = active_graph.astream_events(initial_state, config=config, version="v2")
-
-        async for sse_event in _process_multiagent_stream(event_stream, all_tool_names):
-            yield sse_event
-
-        snapshot = active_graph.get_state(config)
-        if snapshot.tasks and snapshot.tasks[0].interrupts:
-            interrupt_data = snapshot.tasks[0].interrupts[0].value
-
-            # Determine speaker from state for GUI display
-            state_values = snapshot.values
-            caller = state_values.get("last_tool_caller")
-            if caller == "expert":
-                idx = state_values.get("current_expert_index", 0)
-                speaker = f"Expert_{idx + 1}"
-            elif caller == "synthesizer":
-                speaker = "Synthesizer"
-            elif caller == "overseer":
-                speaker = "Overseer"
-            else:
-                speaker = None
-
-            yield {
-                "event": "tool_call",
-                "data": {
-                    "name": interrupt_data["name"],
-                    "args": interrupt_data["args"],
-                    "speaker": speaker
-                }
-            }
-
-            yield {
-                "event": "client_tool_call",
-                "data": {
-                    "session_id": thread_id,
-                    "tool_calls": [{
-                        "name": interrupt_data["name"],
-                        "args": interrupt_data["args"],
-                        "call_id": interrupt_data["id"]
-                    }]
-                }
-            }
-        else:
-            # Store consigliere results if conversation store is active
-            if use_store:
-                persona = "synthesizer" if mode == "parallel" else "overseer"
-
-                # Store consigliere tool interactions (AIMessage+tool_calls, ToolMessage)
-                tool_msgs = _extract_consigliere_tool_interactions(config, mode, active_graph)
-                if tool_msgs:
-                    conversation_store.add_consigliere_messages(
-                        conversation_id, turn, persona, mode, tool_msgs,
-                    )
-
-                # Store final public response
-                public_response = _extract_multiagent_public_response(config, mode, active_graph)
-                if public_response:
-                    conversation_store.add_public_response(
-                        conversation_id, turn, persona, mode, public_response,
-                    )
-                conversation_store.unregister_thread(thread_id)
-            # No turn-level cost here: each bubble already carries its own price
-            # via data["cost"] on the "message"/"overseer_decision" SSE events.
-            yield {"event": "done", "data": {"finish_reason": "stop"}}
-            _session_config_cache.pop(thread_id, None)
-            _session_graph_cache.pop(thread_id, None)
-
-    except Exception as e:
-        if use_store:
-            conversation_store.rollback_response(conversation_id, turn)
-            conversation_store.unregister_thread(thread_id)
-        yield {"event": "error", "data": {"error": str(e)}}
-        _session_config_cache.pop(thread_id, None)
-        _session_graph_cache.pop(thread_id, None)
+    # --- LangGraph execution (sequential experts, collaborative, or synthesizer after parallel) ---
+    async for event in _drive_multiagent_graph(
+        initial_state,
+        session_id=thread_id,
+        config=config,
+        all_tool_names=all_tool_names,
+        conversation_store=conversation_store if use_store else None,
+    ):
+        yield event
 
 
 async def resume_multiagent(
@@ -2087,7 +1880,7 @@ async def resume_multiagent(
                 if event["event"] == "_experts_done":
                     parallel_responses = event["data"]["parallel_responses"]
                 elif event["event"] == "_need_resume":
-                    # More client tools needed — store updated context and return
+                    # More client tools needed — tasks stay alive in _parallel_session_cache
                     return
                 else:
                     yield event
@@ -2099,62 +1892,14 @@ async def resume_multiagent(
             ctx = _parallel_session_cache.pop(multiagent_session_id, {})
             initial_state = ctx.get("initial_state", {})
             initial_state["parallel_responses"] = parallel_responses
-            initial_state["current_expert_index"] = len(
-                _session_config_cache.get(multiagent_session_id, {})
-                .get("configurable", {})
-                .get("expert_models", [])
-            )
-            conv_id = ctx.get("conversation_id")
-            conv_store = ctx.get("conversation_store")
-            turn = ctx.get("turn")
-            use_store = ctx.get("use_store", False)
+            config = _session_config_cache.get(multiagent_session_id)
+            if not config:
+                raise RuntimeError("LangGraph session context lost after parallel experts")
+            initial_state["current_expert_index"] = len(config["configurable"].get("expert_models", []))
+            conv_store = ctx.get("conversation_store") if ctx.get("use_store") else None
             all_tool_names = ctx.get("all_tool_names", set())
-            mode = ctx.get("mode", "parallel")
 
             print(f"[resume_multiagent] Parallel experts done: {list(parallel_responses.keys())}. Running synthesizer.")
-
-            # Run synthesizer via LangGraph (route_start will skip to synthesizer)
-            config = _session_config_cache.get(multiagent_session_id)
-            active_graph = _session_graph_cache.get(multiagent_session_id)
-            if not config or not active_graph:
-                raise RuntimeError("LangGraph session context lost after parallel experts")
-
-            event_stream = active_graph.astream_events(initial_state, config=config, version="v2")
-            async for sse_event in _process_multiagent_stream(event_stream, all_tool_names):
-                yield sse_event
-
-            # Check for synthesizer interrupt (client tools)
-            snapshot = active_graph.get_state(config)
-            if snapshot.tasks and snapshot.tasks[0].interrupts:
-                interrupt_data = snapshot.tasks[0].interrupts[0].value
-                yield {
-                    "event": "tool_call",
-                    "data": {"name": interrupt_data["name"], "args": interrupt_data["args"], "speaker": "Synthesizer"}
-                }
-                yield {
-                    "event": "client_tool_call",
-                    "data": {
-                        "session_id": multiagent_session_id,
-                        "tool_calls": [{"name": interrupt_data["name"], "args": interrupt_data["args"], "call_id": interrupt_data["id"]}]
-                    }
-                }
-            else:
-                # Synthesizer done — store results
-                if use_store and conv_store:
-                    persona = "synthesizer" if mode == "parallel" else "overseer"
-                    tool_msgs = _extract_consigliere_tool_interactions(config, mode, active_graph)
-                    if tool_msgs:
-                        conv_store.add_consigliere_messages(conv_id, turn, persona, mode, tool_msgs)
-                    public_response = _extract_multiagent_public_response(config, mode, active_graph)
-                    if public_response:
-                        conv_store.add_public_response(conv_id, turn, persona, mode, public_response)
-                    conv_store.unregister_thread(multiagent_session_id)
-                # No turn-level cost here: each bubble already carries its own price
-                # via data["cost"] on the "message"/"overseer_decision" SSE events.
-                yield {"event": "done", "data": {"finish_reason": "stop"}}
-                _session_config_cache.pop(multiagent_session_id, None)
-                _session_graph_cache.pop(multiagent_session_id, None)
-
         except Exception as e:
             _parallel_session_cache.pop(multiagent_session_id, None)
             if conversation_store:
@@ -2163,106 +1908,37 @@ async def resume_multiagent(
                     conversation_store.rollback_response(mapping.conversation_id, mapping.turn)
                     conversation_store.unregister_thread(multiagent_session_id)
             yield {"event": "error", "data": {"error": str(e)}}
-            _session_config_cache.pop(multiagent_session_id, None)
-            _session_graph_cache.pop(multiagent_session_id, None)
+            _cleanup_multiagent_session(multiagent_session_id)
+            return
+
+        async for event in _drive_multiagent_graph(
+            initial_state,
+            session_id=multiagent_session_id,
+            config=config,
+            all_tool_names=all_tool_names,
+            conversation_store=conv_store,
+        ):
+            yield event
         return
 
     # --- Standard LangGraph resume (sequential experts, synthesizer, or collaborative) ---
     config = _session_config_cache.get(multiagent_session_id)
-    active_graph = _session_graph_cache.get(multiagent_session_id)
-    if not config or not active_graph:
+    if not config:
         yield {"event": "error", "data": {"error": "Session context lost (server restart?)"}}
         return
 
     cfg = config["configurable"]
-    all_tool_names = {t.name for t in
+    all_tool_names = {
+        t.name for t in
         cfg.get("expert_server_tools", []) + cfg.get("expert_client_tools", [])
-        + cfg.get("supervisor_server_tools", []) + cfg.get("supervisor_client_tools", [])}
+        + cfg.get("supervisor_server_tools", []) + cfg.get("supervisor_client_tools", [])
+    }
 
-    result_str = tool_results[0]["result"]
-
-    try:
-        event_stream = active_graph.astream_events(
-            Command(resume=result_str),
-            config=config,
-            version="v2"
-        )
-
-        async for sse_event in _process_multiagent_stream(event_stream, all_tool_names):
-            yield sse_event
-
-        snapshot = active_graph.get_state(config)
-        if snapshot.tasks and snapshot.tasks[0].interrupts:
-            interrupt_data = snapshot.tasks[0].interrupts[0].value
-
-            state_values = snapshot.values
-            caller = state_values.get("last_tool_caller")
-            if caller == "expert":
-                idx = state_values.get("current_expert_index", 0)
-                speaker = f"Expert_{idx + 1}"
-            elif caller == "synthesizer":
-                speaker = "Synthesizer"
-            elif caller == "overseer":
-                speaker = "Overseer"
-            else:
-                speaker = None
-
-            yield {
-                "event": "tool_call",
-                "data": {
-                    "name": interrupt_data["name"],
-                    "args": interrupt_data["args"],
-                    "speaker": speaker
-                }
-            }
-
-            yield {
-                "event": "client_tool_call",
-                "data": {
-                    "session_id": multiagent_session_id,
-                    "tool_calls": [{
-                        "name": interrupt_data["name"],
-                        "args": interrupt_data["args"],
-                        "call_id": interrupt_data["id"]
-                    }]
-                }
-            }
-        else:
-            # Store consigliere results if conversation store is active
-            if conversation_store:
-                mapping = conversation_store.lookup_thread(multiagent_session_id)
-                if mapping:
-                    state_mode = snapshot.values.get("mode", "parallel")
-                    persona = "synthesizer" if state_mode == "parallel" else "overseer"
-
-                    # Store consigliere tool interactions
-                    tool_msgs = _extract_consigliere_tool_interactions(config, state_mode, active_graph)
-                    if tool_msgs:
-                        conversation_store.add_consigliere_messages(
-                            mapping.conversation_id, mapping.turn,
-                            persona, state_mode, tool_msgs,
-                        )
-
-                    # Store final public response
-                    public_response = _extract_multiagent_public_response(config, state_mode, active_graph)
-                    if public_response:
-                        conversation_store.add_public_response(
-                            mapping.conversation_id, mapping.turn,
-                            persona, state_mode, public_response,
-                        )
-                    conversation_store.unregister_thread(multiagent_session_id)
-            # No turn-level cost here: each bubble already carries its own price
-            # via data["cost"] on the "message"/"overseer_decision" SSE events.
-            yield {"event": "done", "data": {"finish_reason": "stop"}}
-            _session_config_cache.pop(multiagent_session_id, None)
-            _session_graph_cache.pop(multiagent_session_id, None)
-
-    except Exception as e:
-        if conversation_store:
-            mapping = conversation_store.lookup_thread(multiagent_session_id)
-            if mapping:
-                conversation_store.rollback_response(mapping.conversation_id, mapping.turn)
-                conversation_store.unregister_thread(multiagent_session_id)
-        yield {"event": "error", "data": {"error": str(e)}}
-        _session_config_cache.pop(multiagent_session_id, None)
-        _session_graph_cache.pop(multiagent_session_id, None)
+    async for event in _drive_multiagent_graph(
+        Command(resume=tool_results[0]["result"]),
+        session_id=multiagent_session_id,
+        config=config,
+        all_tool_names=all_tool_names,
+        conversation_store=conversation_store,
+    ):
+        yield event

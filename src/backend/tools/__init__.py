@@ -1,21 +1,9 @@
-import sys
-from pathlib import Path
 from typing import Any
 
-_THIS_DIR = Path(__file__).parent
-if str(_THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR))
-
-try:
-    from .web import create_web_search_tool, fetch_url_tool
-    from .calculator import calculate_tool
-    from .date import get_current_date_tool
-    from .word_tools import CLIENT_TOOLS as _CLIENT_TOOL_LIST, CLIENT_TOOL_CATEGORY
-except ImportError:
-    from web import create_web_search_tool, fetch_url_tool
-    from calculator import calculate_tool
-    from date import get_current_date_tool
-    from word_tools import CLIENT_TOOLS as _CLIENT_TOOL_LIST, CLIENT_TOOL_CATEGORY
+from .web import create_web_search_tool, fetch_url_tool
+from .calculator import calculate_tool
+from .date import get_current_date_tool
+from .word_tools import CLIENT_TOOLS as _CLIENT_TOOL_LIST, CLIENT_TOOL_CATEGORY
 
 # Server-side tools that don't require per-request credentials
 SERVER_TOOLS = {
@@ -27,14 +15,8 @@ SERVER_TOOLS = {
 # Client-side Word tools — schemas only, executed via frontend Office.js
 CLIENT_TOOLS = {t.name: t for t in _CLIENT_TOOL_LIST}
 
-# Combined lookup for all known tools (excludes dynamic web_search)
-ALL_TOOLS = {**SERVER_TOOLS, **CLIENT_TOOLS}
-
-# Tool categorization for multiagent system, derived from CLIENT_TOOL_CATEGORY
-# so the split can never drift from the actual tool definitions.
-READ_ONLY_WORD_TOOLS = {n for n, c in CLIENT_TOOL_CATEGORY.items() if c != "write"}
+# Write-category Word tools (used by system_prompts.py)
 WRITE_WORD_TOOLS = {n for n, c in CLIENT_TOOL_CATEGORY.items() if c == "write"}
-EXPERT_WORD_TOOLS = READ_ONLY_WORD_TOOLS  # decision: experts keep selection tools
 
 def _build_server_tools(tavily_api_key: str | None = None) -> dict:
     """Build server tools dict, including web_search only if Tavily key is available."""
@@ -97,9 +79,6 @@ __all__ = [
     "get_tools",
     "SERVER_TOOLS",
     "CLIENT_TOOLS",
-    "ALL_TOOLS",
-    "READ_ONLY_WORD_TOOLS",
     "WRITE_WORD_TOOLS",
-    "EXPERT_WORD_TOOLS",
     "CLIENT_TOOL_CATEGORY",
 ]

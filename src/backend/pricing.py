@@ -24,25 +24,9 @@ import litellm
 from litellm.types.utils import CostPerToken
 from langchain_core.messages import BaseMessage
 
-try:
-    from .agents.context import count_tokens
-    from .providers.base import get_provider, get_model_name, get_effective_effort
-except ImportError:  # direct execution (python main.py)
-    from agents.context import count_tokens
-    from providers.base import get_provider, get_model_name, get_effective_effort
-
-
-# WordLLMs provider -> litellm custom_llm_provider for automatic cost lookups.
-_LITELLM_PROVIDER = {
-    "openai": "openai",
-    "azure": "azure",
-    "gemini": "gemini",
-    "groq": "groq",
-    "anthropic": "anthropic",
-    "togetherai": "together_ai",
-}
-# Local providers have no API cost; require an explicit override to show a price.
-_LOCAL_PROVIDERS = {"ollama", "lmstudio"}
+from .agents.context import count_tokens
+from .providers.base import get_provider, get_model_name, get_effective_effort
+from .providers.effort import LITELLM_PROVIDER_PREFIX as _LITELLM_PROVIDER, LOCAL_PROVIDERS as _LOCAL_PROVIDERS
 
 
 _MODEL_COSTS_PATH: Path | None = None
@@ -186,12 +170,6 @@ def usage_details_from_message(msg: Any) -> dict[str, int | None]:
     }
 
 
-def usage_from_message(msg: Any) -> tuple[int | None, int | None]:
-    """Extract (input_tokens, output_tokens) from an AIMessage / chunk."""
-    details = usage_details_from_message(msg)
-    return details["input_tokens"], details["output_tokens"]
-
-
 def compute_cost(
     model: Any,
     *,
@@ -243,6 +221,43 @@ def compute_cost(
     except Exception as e:
         print(f"[pricing] cost computation failed (ignored): {type(e).__name__}: {e}")
         return None
+
+
+def cost_from_usage(
+    model: Any,
+    usage: dict[str, Any] | None = None,
+    *,
+    lc_messages: Sequence[BaseMessage] | None = None,
+    output_text: str | None = None,
+) -> dict[str, Any]:
+    """Compute a guaranteed non-None cost dict from a usage dict (falling back to unknown_cost).
+
+    Accepts either a normalized usage dict (with ``cache_read_input_tokens`` /
+    ``cache_creation_input_tokens``) or a raw LangChain ``usage_metadata`` dict
+    (with ``input_token_details``). Passing ``lc_messages=None`` / ``output_text=None``
+    disables token estimation so usage-less calls render as "-" (unknown_cost).
+    """
+    if isinstance(usage, dict):
+        in_tok = usage.get("input_tokens")
+        out_tok = usage.get("output_tokens")
+        if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
+            cache_read = usage.get("cache_read_input_tokens") or 0
+            cache_creation = usage.get("cache_creation_input_tokens") or 0
+        else:
+            cache_read, cache_creation = _extract_cache_tokens_from_usage_metadata(usage)
+    else:
+        in_tok = out_tok = None
+        cache_read = cache_creation = 0
+
+    return compute_cost(
+        model,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cache_read_input_tokens=cache_read,
+        cache_creation_input_tokens=cache_creation,
+        lc_messages=lc_messages,
+        output_text=output_text,
+    ) or unknown_cost(model)
 
 
 def unknown_cost(model: Any) -> dict[str, Any]:

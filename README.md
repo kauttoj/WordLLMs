@@ -84,7 +84,7 @@ Key multi-agent capabilities:
 - **Per-role reasoning effort**: Inherit from provider settings or override effort per expert/overseer
 - **Tool access control**: Experts get read & selection access only; only the overseer/synthesizer can write
 - **Per-expert private memory**: In collaborative mode, each expert maintains private analytical notes across rounds
-- **Operating modes**: Supports **Combined** (single-step tools + structured output) and **Legacy** (`<public>`/`<private>` tags with optional Formatter fallback)
+- **Structured expert output**: Uses combined native tools + JSON schema in a single LLM call per collaborative expert turn
 - **Optional full history & auto-switch**: Give experts cross-turn conversation history, or auto-switch back to Agent mode after a collaborative run finishes
 
 ### 28 Document Tools + Server Tools
@@ -220,7 +220,7 @@ docker rm wordllms
 
 ```
 
-Then repeat those same two pull and run commands as above.
+Then repeat those same two pull and run commands as above (or run `launch_docker.cmd --pull` on Windows).
 
 Your settings, prompts, conversation history, attachments, and MCP server configs are stored in the profile folder you chose in step 1 and are automatically reloaded by the new container. In the rare case that a new version introduces a breaking change incompatible with your existing data, the app will move your old files to an `archive_<timestamp>` subfolder in that same directory and start fresh automatically.
 

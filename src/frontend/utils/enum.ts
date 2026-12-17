@@ -86,9 +86,6 @@ export const localStorageKey = {
   // mcp
   enabledMcpTools: 'enabledMcpTools',
   knownMcpTools: 'knownMcpTools',
-  // proxy
-  enableProxy: 'enableProxy',
-  proxy: 'proxy',
   defaultSystemPrompt: 'defaultSystemPrompt',
   defaultPrompt: 'defaultPrompt',
 } as const

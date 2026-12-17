@@ -747,6 +747,35 @@ async function disambiguateAnchors(
   return null
 }
 
+async function trimAndExpandAnchorPair(
+  context: Word.RequestContext,
+  pair: { startRange: Word.Range; endRange: Word.Range },
+  anchors: { startAnchor: string; endAnchor: string; startOffset: number; endOffset: number },
+): Promise<Word.Range> {
+  let trimmedStart = pair.startRange
+  let trimmedEnd = pair.endRange
+
+  if (anchors.startOffset > 0) {
+    trimmedStart = await trimAnchorRange(
+      context,
+      pair.startRange,
+      anchors.startAnchor.slice(anchors.startOffset),
+      anchors.startOffset,
+      'start',
+    )
+  }
+  if (anchors.endOffset > 0) {
+    trimmedEnd = await trimAnchorRange(
+      context,
+      pair.endRange,
+      anchors.endAnchor.slice(0, anchors.endAnchor.length - anchors.endOffset),
+      anchors.endOffset,
+      'end',
+    )
+  }
+  return trimmedStart.expandTo(trimmedEnd)
+}
+
 async function resolveCleanTextToRange(
   context: Word.RequestContext,
   body: Word.Body,
@@ -774,29 +803,8 @@ async function resolveCleanTextToRange(
   const pair = await disambiguateAnchors(context, startItems, endItems)
   if (!pair) return null
 
-  let trimmedStart = pair.startRange
-  let trimmedEnd = pair.endRange
-
-  if (anchors.startOffset > 0) {
-    trimmedStart = await trimAnchorRange(
-      context,
-      pair.startRange,
-      anchors.startAnchor.slice(anchors.startOffset),
-      anchors.startOffset,
-      'start',
-    )
-  }
-  if (anchors.endOffset > 0) {
-    trimmedEnd = await trimAnchorRange(
-      context,
-      pair.endRange,
-      anchors.endAnchor.slice(0, anchors.endAnchor.length - anchors.endOffset),
-      anchors.endOffset,
-      'end',
-    )
-  }
-
-  return { range: trimmedStart.expandTo(trimmedEnd), cleanIdx: idx }
+  const range = await trimAndExpandAnchorPair(context, pair, anchors)
+  return { range, cleanIdx: idx }
 }
 
 async function resolveAllOccurrences(
@@ -898,31 +906,10 @@ async function resolveAllOccurrences(
     const pair = await disambiguateAnchors(context, filteredStart, endItems)
     if (!pair) continue
 
-    let trimmedStart = pair.startRange
-    let trimmedEnd = pair.endRange
-
-    if (anchors.startOffset > 0) {
-      trimmedStart = await trimAnchorRange(
-        context,
-        pair.startRange,
-        anchors.startAnchor.slice(anchors.startOffset),
-        anchors.startOffset,
-        'start',
-      )
-    }
-    if (anchors.endOffset > 0) {
-      trimmedEnd = await trimAnchorRange(
-        context,
-        pair.endRange,
-        anchors.endAnchor.slice(0, anchors.endAnchor.length - anchors.endOffset),
-        anchors.endOffset,
-        'end',
-      )
-    }
-
+    const range = await trimAndExpandAnchorPair(context, pair, anchors)
     resolved.push({
       positionIndex: occ.positionIndex,
-      range: trimmedStart.expandTo(trimmedEnd),
+      range,
     })
   }
 

@@ -91,12 +91,10 @@ import { message as messageUtil } from '@/utils/message'
 
 defineProps<{
   threadId?: string
-  currentCheckpointId?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'select-thread', threadId: string): void
-  (e: 'restore', checkpointId: string): void
   (e: 'close'): void
 }>()
 

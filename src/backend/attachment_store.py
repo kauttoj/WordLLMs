@@ -34,10 +34,8 @@ import shutil
 import threading
 from pathlib import Path
 
-try:
-    from . import file_processing
-except ImportError:  # direct execution (python main.py)
-    import file_processing
+from . import file_processing
+from .profile_store import atomic_write_json
 
 
 # Total decoded-byte cap per upload call. Measured on decoded bytes, not the
@@ -94,11 +92,7 @@ def _read_index(conversation_id: str) -> dict:
 
 
 def _write_index(conversation_id: str, index: dict) -> None:
-    path = _index_path(conversation_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(index, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_json(_index_path(conversation_id), index)
 
 
 def _sanitize_stem(filename: str) -> str:
@@ -130,7 +124,11 @@ def save_attachments(conversation_id: str, files: list[dict]) -> list[dict]:
     """
     conversation_id = _sanitize_conversation_id(conversation_id)
 
-    total_bytes = sum(len(base64.b64decode(f["data"])) for f in files)
+    # Decode base64 once up front (outside _lock) to validate total size and avoid double decoding.
+    decoded_files: list[tuple[str, bytes]] = [
+        (f["filename"], base64.b64decode(f["data"])) for f in files
+    ]
+    total_bytes = sum(len(raw) for _, raw in decoded_files)
     if total_bytes > MAX_ATTACHMENTS_BYTES:
         raise ValueError(
             f"Total attachment size ({total_bytes} bytes) exceeds the "
@@ -141,35 +139,35 @@ def save_attachments(conversation_id: str, files: list[dict]) -> list[dict]:
     conv_dir.mkdir(parents=True, exist_ok=True)
 
     results: list[dict] = []
-    with _lock:
-        index = _read_index(conversation_id)
-        for f in files:
-            filename = f["filename"]
-            data_b64 = f["data"]
-            attachment_id = secrets.token_hex(6)
-            stem = _sanitize_stem(filename)
+    for filename, raw in decoded_files:
+        attachment_id = secrets.token_hex(6)
+        stem = _sanitize_stem(filename)
 
-            if file_processing.is_image(filename):
-                raw = base64.b64decode(data_b64)
-                ext = Path(filename).suffix or ""
-                stored_name = f"{stem}__{attachment_id}{ext}"
-                (conv_dir / stored_name).write_bytes(raw)
-                kind = "image"
-                chars = 0
-            else:
-                # Untruncated: char_limit is applied at injection time instead,
-                # so a later change to the setting affects already-stored files.
-                text, _trunc_info = file_processing.parse_file(filename, data_b64, char_limit=0)
-                stored_name = f"{stem}__{attachment_id}.txt"
-                # newline="" on both write and read disables Python's universal-newline
-                # translation, so a CRLF source round-trips to the exact same string the
-                # parser produced. Anything else would make a restored message differ
-                # from a freshly-sent one.
-                with (conv_dir / stored_name).open("w", encoding="utf-8", newline="") as fh:
-                    fh.write(text)
-                kind = "text"
-                chars = len(text)
+        # Parse and write the uniquely-named backing file outside _lock so
+        # slow document parsing never blocks concurrent requests.
+        if file_processing.is_image(filename):
+            ext = Path(filename).suffix or ""
+            stored_name = f"{stem}__{attachment_id}{ext}"
+            (conv_dir / stored_name).write_bytes(raw)
+            kind = "image"
+            chars = 0
+        else:
+            # Untruncated: char_limit is applied at injection time instead,
+            # so a later change to the setting affects already-stored files.
+            text = file_processing.parse_file(filename, raw_bytes=raw)
+            stored_name = f"{stem}__{attachment_id}.txt"
+            # newline="" on both write and read disables Python's universal-newline
+            # translation, so a CRLF source round-trips to the exact same string the
+            # parser produced. Anything else would make a restored message differ
+            # from a freshly-sent one.
+            with (conv_dir / stored_name).open("w", encoding="utf-8", newline="") as fh:
+                fh.write(text)
+            kind = "text"
+            chars = len(text)
 
+        # Hold _lock only for the brief index read-modify-write.
+        with _lock:
+            index = _read_index(conversation_id)
             index[attachment_id] = {
                 "filename": filename,
                 "kind": kind,
@@ -180,9 +178,9 @@ def save_attachments(conversation_id: str, files: list[dict]) -> list[dict]:
             # loses the entry for the file that actually failed.
             _write_index(conversation_id, index)
 
-            results.append({
-                "id": attachment_id, "filename": filename, "kind": kind, "chars": chars,
-            })
+        results.append({
+            "id": attachment_id, "filename": filename, "kind": kind, "chars": chars,
+        })
 
     return results
 

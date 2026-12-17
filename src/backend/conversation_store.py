@@ -29,64 +29,23 @@ from typing import Any, Literal
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, ToolMessage
 from litellm import token_counter
 
-try:
-    from . import attachment_store
-except ImportError:  # direct execution (python main.py)
-    import attachment_store
+from . import attachment_store
+from .agents.context import (
+    IMAGE_TOKENS_ESTIMATE,
+    count_image_parts as _count_image_parts,
+    count_msg_chars as _count_msg_chars,
+    message_to_litellm as _msg_to_litellm,
+)
 
 
 # ---------------------------------------------------------------------------
 # Token / character counting helpers
 # ---------------------------------------------------------------------------
 
-def _msg_to_litellm(msg: BaseMessage) -> dict[str, Any]:
-    """Convert a LangChain message to litellm dict format."""
-    if isinstance(msg, HumanMessage):
-        role = "user"
-    elif isinstance(msg, AIMessage):
-        role = "assistant"
-    elif isinstance(msg, ToolMessage):
-        role = "tool"
-    else:
-        role = "user"
-    # Pass content as-is (str or multimodal list) so litellm can handle it properly
-    d: dict[str, Any] = {"role": role, "content": msg.content}
-    if isinstance(msg, ToolMessage):
-        d["tool_call_id"] = msg.tool_call_id
-    if isinstance(msg, AIMessage) and msg.tool_calls:
-        d["tool_calls"] = [
-            {"id": tc["id"], "type": "function",
-             "function": {"name": tc["name"], "arguments": json.dumps(tc["args"])}}
-            for tc in msg.tool_calls
-        ]
-    return d
-
-
-# Approximate tokens per image — most providers charge 800-1600 tokens per image.
-_IMAGE_TOKENS_ESTIMATE = 1200
-
-
-def _count_image_parts(msg: BaseMessage) -> int:
-    """Count image_url parts in multimodal message content."""
-    if not isinstance(msg.content, list):
-        return 0
-    return sum(1 for p in msg.content if isinstance(p, dict) and p.get("type") == "image_url")
-
-
-def _count_msg_chars(msg: BaseMessage) -> int:
-    """Count text characters in a message's content (images excluded)."""
-    c = msg.content
-    if isinstance(c, str):
-        return len(c)
-    if isinstance(c, list):
-        return sum(len(p.get("text", "")) for p in c if isinstance(p, dict))
-    return 0
-
-
 def _count_msg_tokens(msg: BaseMessage) -> int:
     """Estimate tokens for a single message, averaged across two tokenizers."""
     m = _msg_to_litellm(msg)
-    image_tokens = _count_image_parts(msg) * _IMAGE_TOKENS_ESTIMATE
+    image_tokens = _count_image_parts(msg) * IMAGE_TOKENS_ESTIMATE
     try:
         c1 = token_counter(model="gpt-5", messages=[m])
         c2 = token_counter(model="claude-sonnet-4-5", messages=[m])
@@ -343,15 +302,11 @@ class ConversationStore:
         print(f"[ConversationStore] Switching database: {old_path} -> {new_path}")
         self._open_database(new_path)
 
-    @property
-    def db_path(self) -> str:
-        return self._db_path
-
     # --- Conversation entry persistence ---
 
     def _db_insert_entry(
         self, conversation_id: str, turn: int, persona: str, mode: str,
-        message: BaseMessage, visibility: str,
+        message: BaseMessage, visibility: str, *, commit: bool = True,
     ) -> None:
         assert self._conn is not None
         msg_json = json.dumps(_serialize_message(message), ensure_ascii=False)
@@ -360,7 +315,8 @@ class ConversationStore:
             "VALUES (?, ?, ?, ?, ?, ?)",
             (conversation_id, turn, persona, mode, msg_json, visibility),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
 
     def _db_upsert_conversation(self, conversation_id: str, conv: Conversation) -> None:
         assert self._conn is not None
@@ -415,19 +371,47 @@ class ConversationStore:
 
         return conv
 
+    # --- Internal cache & stat helpers ---
+
+    def _load_or_cache(self, conversation_id: str) -> Conversation | None:
+        """Return cached conversation, lazily hydrating from SQLite if present."""
+        conv = self._conversations.get(conversation_id)
+        if conv is None:
+            loaded = self._load_conversation_from_db(conversation_id)
+            if loaded is not None:
+                self._conversations[conversation_id] = loaded
+                conv = loaded
+        return conv
+
+    @staticmethod
+    def _recompute_stats(conv: Conversation) -> None:
+        """Recompute total_chars and total_tokens across all entries."""
+        conv.total_chars = sum(_count_msg_chars(e.message) for e in conv.entries)
+        conv.total_tokens = sum(_count_msg_tokens(e.message) for e in conv.entries)
+
+    @staticmethod
+    def _thread_row_to_dict(row: tuple) -> dict:
+        return {
+            "id": row[0],
+            "title": row[1],
+            "messages": json.loads(row[2]),
+            "mode": row[3],
+            "provider": row[4],
+            "model": row[5],
+            "messageCount": row[6],
+            "createdAt": row[7],
+            "updatedAt": row[8],
+        }
+
     # --- Public API (same signatures as before) ---
 
     def get_or_create(self, conversation_id: str) -> Conversation:
-        if conversation_id not in self._conversations:
-            # Try loading from DB
-            loaded = self._load_conversation_from_db(conversation_id)
-            if loaded:
-                self._conversations[conversation_id] = loaded
-            else:
-                conv = Conversation()
-                self._conversations[conversation_id] = conv
-                self._db_upsert_conversation(conversation_id, conv)
-        return self._conversations[conversation_id]
+        conv = self._load_or_cache(conversation_id)
+        if conv is None:
+            conv = Conversation()
+            self._conversations[conversation_id] = conv
+            self._db_upsert_conversation(conversation_id, conv)
+        return conv
 
     def start_turn(self, conversation_id: str) -> int:
         with self._lock_for(conversation_id):
@@ -483,13 +467,7 @@ class ConversationStore:
 
         Used by chat, agent, overseer, and synthesizer.
         """
-        conv = self._conversations.get(conversation_id)
-        if not conv:
-            # Try loading from DB (lazy hydration)
-            loaded = self._load_conversation_from_db(conversation_id)
-            if loaded:
-                self._conversations[conversation_id] = loaded
-                conv = loaded
+        conv = self._load_or_cache(conversation_id)
         if not conv:
             return []
         return [e.message for e in conv.entries]
@@ -525,44 +503,17 @@ class ConversationStore:
         self._db_upsert_conversation(conversation_id, conv)
 
     def get_system_prompt(self, conversation_id: str) -> str | None:
-        conv = self._conversations.get(conversation_id)
-        if conv:
-            return conv.system_prompt
-        # Try DB
-        loaded = self._load_conversation_from_db(conversation_id)
-        if loaded:
-            self._conversations[conversation_id] = loaded
-            return loaded.system_prompt
-        return None
+        conv = self._load_or_cache(conversation_id)
+        return conv.system_prompt if conv else None
 
     # --- Error rollback ---
-
-    def rollback_turn(self, conversation_id: str, turn: int) -> None:
-        """Remove all entries from a failed turn and decrement the counter."""
-        conv = self._conversations.get(conversation_id)
-        if conv:
-            conv.entries = [e for e in conv.entries if e.turn != turn]
-            if conv.turn_counter >= turn:
-                conv.turn_counter = turn - 1
-            # Recompute stats from remaining entries
-            conv.total_chars = sum(_count_msg_chars(e.message) for e in conv.entries)
-            conv.total_tokens = sum(_count_msg_tokens(e.message) for e in conv.entries)
-            self._db_upsert_conversation(conversation_id, conv)
-
-        # Also remove from DB
-        assert self._conn is not None
-        self._conn.execute(
-            "DELETE FROM entries WHERE conversation_id = ? AND turn = ?",
-            (conversation_id, turn),
-        )
-        self._conn.commit()
 
     def rollback_response(self, conversation_id: str, turn: int) -> None:
         """Remove non-user entries from a failed turn, preserving the user message.
 
-        Unlike rollback_turn(), this keeps the HumanMessage so the user's query
-        remains in LLM context for subsequent turns. The turn counter is NOT
-        decremented because the turn still exists (with a user message).
+        Keeps the HumanMessage so the user's query remains in LLM context for
+        subsequent turns. The turn counter is NOT decremented because the turn
+        still exists (with a user message).
         """
         conv = self._conversations.get(conversation_id)
         if conv:
@@ -570,8 +521,7 @@ class ConversationStore:
                 e for e in conv.entries
                 if not (e.turn == turn and not isinstance(e.message, HumanMessage))
             ]
-            conv.total_chars = sum(_count_msg_chars(e.message) for e in conv.entries)
-            conv.total_tokens = sum(_count_msg_tokens(e.message) for e in conv.entries)
+            self._recompute_stats(conv)
             self._db_upsert_conversation(conversation_id, conv)
 
         assert self._conn is not None
@@ -605,8 +555,7 @@ class ConversationStore:
             )
 
         # Recompute stats
-        conv.total_chars = sum(_count_msg_chars(e.message) for e in conv.entries)
-        conv.total_tokens = sum(_count_msg_tokens(e.message) for e in conv.entries)
+        self._recompute_stats(conv)
         self._db_upsert_conversation(conversation_id, conv)
 
         # Update DB entry
@@ -625,17 +574,11 @@ class ConversationStore:
         Used by Retry: truncate the conversation so the turn can be
         re-sent fresh via the normal processChat flow.
         """
-        conv = self._conversations.get(conversation_id)
-        if not conv:
-            loaded = self._load_conversation_from_db(conversation_id)
-            if loaded:
-                self._conversations[conversation_id] = loaded
-                conv = loaded
+        conv = self._load_or_cache(conversation_id)
         if conv:
             conv.entries = [e for e in conv.entries if e.turn < from_turn]
             conv.turn_counter = from_turn - 1
-            conv.total_chars = sum(_count_msg_chars(e.message) for e in conv.entries)
-            conv.total_tokens = sum(_count_msg_tokens(e.message) for e in conv.entries)
+            self._recompute_stats(conv)
             self._db_upsert_conversation(conversation_id, conv)
 
         assert self._conn is not None
@@ -669,8 +612,7 @@ class ConversationStore:
                     message=entry.message,
                     visibility=entry.visibility,
                 ))
-        target.total_chars = sum(_count_msg_chars(e.message) for e in target.entries)
-        target.total_tokens = sum(_count_msg_tokens(e.message) for e in target.entries)
+        self._recompute_stats(target)
 
         self._conversations[target_id] = target
         self._db_upsert_conversation(target_id, target)
@@ -679,7 +621,7 @@ class ConversationStore:
         for entry in target.entries:
             self._db_insert_entry(
                 target_id, entry.turn, entry.persona, entry.mode,
-                entry.message, entry.visibility,
+                entry.message, entry.visibility, commit=False,
             )
         self._conn.commit()
 
@@ -726,17 +668,7 @@ class ConversationStore:
         ).fetchone()
         if row is None:
             return None
-        return {
-            "id": row[0],
-            "title": row[1],
-            "messages": json.loads(row[2]),
-            "mode": row[3],
-            "provider": row[4],
-            "model": row[5],
-            "messageCount": row[6],
-            "createdAt": row[7],
-            "updatedAt": row[8],
-        }
+        return self._thread_row_to_dict(row)
 
     def list_threads(self, limit: int = 50) -> list[dict]:
         """List threads ordered by most recently updated."""
@@ -747,21 +679,7 @@ class ConversationStore:
             "FROM threads ORDER BY updated_at DESC LIMIT ?",
             (limit,),
         ).fetchall()
-        result = []
-        for row in rows:
-            messages = json.loads(row[2])
-            result.append({
-                "id": row[0],
-                "title": row[1],
-                "messages": messages,
-                "mode": row[3],
-                "provider": row[4],
-                "model": row[5],
-                "messageCount": row[6],
-                "createdAt": row[7],
-                "updatedAt": row[8],
-            })
-        return result
+        return [self._thread_row_to_dict(row) for row in rows]
 
     def delete_thread(self, thread_id: str) -> bool:
         """Delete a thread and its associated conversation entries."""

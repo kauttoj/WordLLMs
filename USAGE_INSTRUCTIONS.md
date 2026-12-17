@@ -253,7 +253,7 @@ Experts share their responses with each other across multiple rounds of discussi
 
 ### Additional Multi-Agent Options
 In **Settings → Multi-Agent**, you can also configure:
-- **Expert Operating Mode**: **Combined** (default, single-step tools + structured output) or **Legacy** (two-step `<public>`/`<private>` XML format with an optional **Formatter Model** fallback — recommended when experts use Claude/Anthropic models).
+- **Structured Expert Output**: Collaborative experts use native tools + JSON schema in a single call to produce both their public response and private round-to-round notes.
 - **Allow expert full history**: When on, experts see prior conversation turns (user messages and final assistant responses, without tool calls). When off, experts see only the current task.
 - **Use Expert Parallelization**: Runs experts concurrently for speed; turn off if parallel selection tools conflict.
 - In **Settings → General**, **Auto-Switch to Agent Mode After Collaborative** automatically returns you to Agent mode when a collaborative run completes.
@@ -291,7 +291,7 @@ Open Settings by clicking the gear icon. The settings panel has 7 tabs along the
 |---|-----|-----------------|
 | 1 | **General** | UI/reply language, agent iteration limit, LLM call timeout, cost display currency & rate, profile folder, attachment character limit, Tavily API key, markdown rendering, compact tool bubbles, agent todo list, auto-switch after collaborative |
 | 2 | **API Provider** | API keys, base URLs, model selection, custom models, temperature, reasoning effort (filtered to supported tiers), context window size, and `<think>` block filtering (LM Studio) for all 8 providers |
-| 3 | **Multi-Agent** | Expert names, models, and per-role reasoning effort, overseer/synthesizer model, operating mode (Combined/Legacy + Formatter fallback), max rounds, expert full history, and expert parallelization |
+| 3 | **Multi-Agent** | Expert names, models, and per-role reasoning effort, overseer/synthesizer model, max rounds, expert full history, and expert parallelization |
 | 4 | **Quick Actions** | Customize the 8 one-click prompt buttons (name, prompt text, icon, enable/disable) |
 | 5 | **System Prompts** | Create and manage role/persona presets to steer the AI's behavior across a session |
 | 6 | **Tools** | Enable or disable individual Word document tools (28) and general tools (4) available to the agent |

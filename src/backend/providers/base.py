@@ -9,20 +9,13 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_litellm import ChatLiteLLM
 from pydantic import PrivateAttr
 
-try:
-    from .effort import (
-        resolve_effort,
-        display_effort,
-        supports_sampling_params,
-        model_max_output_tokens,
-    )
-except ImportError:  # direct execution (python main.py)
-    from effort import (
-        resolve_effort,
-        display_effort,
-        supports_sampling_params,
-        model_max_output_tokens,
-    )
+from ..schemas import ProviderName
+from .effort import (
+    resolve_effort,
+    display_effort,
+    supports_sampling_params,
+    model_max_output_tokens,
+)
 
 # CLAUDE.md says "crash hard and often when assumptions are not met".
 # drop_params is the ONE explicit exception: litellm silently drops params
@@ -33,10 +26,6 @@ except ImportError:  # direct execution (python main.py)
 litellm.drop_params = True
 
 _IN_DOCKER = os.environ.get("RUNNING_IN_DOCKER") == "1"
-# Default ON: route all LLM calls through ChatLiteLLM so drop_params handles
-# unsupported provider params. Set WORDLLMS_USE_LEGACY=1 to fall back to the
-# old per-provider LangChain classes (e.g. for emergency rollback).
-_USE_LITELLM = os.environ.get("WORDLLMS_USE_LEGACY") != "1"
 
 
 class _TaggedChatLiteLLM(ChatLiteLLM):
@@ -130,14 +119,10 @@ def get_provider(model: BaseChatModel) -> str:
 
     All models constructed via `create_model()` are tagged with
     `_wordllms_provider`. Code that branches on provider should call this
-    helper instead of `isinstance(model, ChatOpenAI/...)` so behavior works
-    uniformly across the legacy per-provider path and the ChatLiteLLM path.
+    helper instead of checking concrete classes.
     """
     p = getattr(model, "_wordllms_provider", None)
     if not p:
-        legacy = _LEGACY_TAGS.get(id(model))
-        if legacy:
-            return legacy[0]
         raise AttributeError(
             f"Model {type(model).__name__} missing _wordllms_provider tag. "
             "All models must be created via providers.base.create_model()."
@@ -149,43 +134,24 @@ def get_model_name(model: BaseChatModel) -> str:
     """Extract the bare model name (without litellm provider prefix).
 
     For ChatLiteLLM, `model.model` is the prefixed string like "openai/gpt-4o";
-    we strip the prefix for clean logs and `litellm.token_counter` (which
-    accepts both forms but bare is cleaner).
+    `_wordllms_raw_model` stores the bare name for clean logs and token counting.
     """
     raw = getattr(model, "_wordllms_raw_model", None)
-    if raw:
-        return raw
-    legacy = _LEGACY_TAGS.get(id(model))
-    if legacy:
-        return legacy[1]
-    name = (
-        getattr(model, 'model_name', None)
-        or getattr(model, 'model', None)
-        or getattr(model, 'deployment_name', None)
-    )
-    if not name:
+    if not raw:
         raise AttributeError(
-            f"{model.__class__.__name__} has no usable model name "
-            f"(model_name={getattr(model, 'model_name', 'MISSING')}, "
-            f"model={getattr(model, 'model', 'MISSING')}, "
-            f"deployment_name={getattr(model, 'deployment_name', 'MISSING')})"
+            f"Model {type(model).__name__} missing _wordllms_raw_model tag. "
+            "All models must be created via providers.base.create_model()."
         )
-    return name.split("/", 1)[1] if "/" in name else name
+    return raw
 
 
 def get_effective_effort(model: BaseChatModel) -> str | None:
     """Read the WordLLMs effort tag attached to the model, for the cost footer.
 
-    Returns None (never raises) when the tag is absent -- e.g. legacy-path
-    models, or providers that never carry a reasoning effort (groq) -- so the
-    footer degrades to "no label" rather than lying about what was applied.
+    Returns None (never raises) when the tag is absent — e.g. providers that
+    never carry a reasoning effort (groq) — so the footer degrades cleanly.
     """
     return getattr(model, "_wordllms_effort", None)
-
-
-def _is_litellm_model(model: BaseChatModel) -> bool:
-    """Return whether this model is the unified ChatLiteLLM wrapper."""
-    return isinstance(model, _TaggedChatLiteLLM)
 
 
 def bind_tools_compat(
@@ -206,13 +172,11 @@ def bind_tools_compat(
         kwargs["tool_choice"] = tool_choice
 
     if provider == "openai":
-        if _is_litellm_model(model):
-            formatted_tools = [
-                convert_to_openai_tool(tool, strict=True)
-                for tool in tools
-            ]
-            return model.bind_tools(formatted_tools, **kwargs)
-        return model.bind_tools(tools, strict=True, **kwargs)
+        formatted_tools = [
+            convert_to_openai_tool(tool, strict=True)
+            for tool in tools
+        ]
+        return model.bind_tools(formatted_tools, **kwargs)
 
     return model.bind_tools(tools, **kwargs)
 
@@ -235,64 +199,38 @@ def with_structured_output_compat(model: BaseChatModel, schema: Any, include_raw
     `{"raw", "parsed", "parsing_error"}` so the caller can recover token usage
     from the raw AIMessage for cost accounting.
     """
-    if _is_litellm_model(model):
-        provider = get_provider(model)
-        if provider == "openai":
-            return model.with_structured_output(schema, include_raw=include_raw)
-        raw_model = get_model_name(model)
-        if provider == "anthropic" or (provider == "azure" and raw_model.lower().startswith("claude")):
-            from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-            if AnthropicConfig().uses_native_structured_output(raw_model):
-                return model.with_structured_output(schema, method="json_schema", include_raw=include_raw)
-        return model.with_structured_output(schema, method="function_calling", include_raw=include_raw)
-    return model.with_structured_output(schema, include_raw=include_raw)
-
-
-def _tag_legacy(model: BaseChatModel, provider: str, raw_model: str) -> BaseChatModel:
-    """Attach WordLLMs metadata to a legacy per-provider model object.
-
-    Uses object.__setattr__ to bypass Pydantic's strict attribute checks on
-    the legacy LangChain provider classes. The litellm path uses the
-    `_TaggedChatLiteLLM` subclass instead.
-    """
-    try:
-        object.__setattr__(model, "_wordllms_provider", provider)
-        object.__setattr__(model, "_wordllms_raw_model", raw_model)
-    except (AttributeError, TypeError):
-        # Fallback: stash in a module-level WeakKeyDictionary if direct set fails.
-        _LEGACY_TAGS[id(model)] = (provider, raw_model)
-    return model
-
-
-_LEGACY_TAGS: dict[int, tuple[str, str]] = {}
-
-
-def _import_provider(name: str):
-    """Import a legacy provider module, handling both package and direct execution."""
-    module_name = f"provider_{name}"
-    try:
-        return __import__(f".{module_name}", globals(), locals(), [f"create_{name}_model"], 1)
-    except ImportError:
-        return __import__(module_name, globals(), locals(), [f"create_{name}_model"], 0)
+    provider = get_provider(model)
+    if provider == "openai":
+        return model.with_structured_output(schema, include_raw=include_raw)
+    raw_model = get_model_name(model)
+    if provider == "anthropic" or (provider == "azure" and raw_model.lower().startswith("claude")):
+        from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+        if AnthropicConfig().uses_native_structured_output(raw_model):
+            return model.with_structured_output(schema, method="json_schema", include_raw=include_raw)
+    return model.with_structured_output(schema, method="function_calling", include_raw=include_raw)
 
 
 # --- LiteLLM unified factory -------------------------------------------------
 
-def _create_model_litellm(
-    provider: str,
+def create_model(
+    provider: ProviderName,
     model: str,
     credentials: dict[str, Any],
-    temperature: float,
-    timeout: int | None,
-    max_retries: int,
-    reasoning_effort: str,
+    temperature: float = 1.0,
+    timeout: int | None = None,
+    max_retries: int = 3,
+    reasoning_effort: str = "medium",
 ) -> _TaggedChatLiteLLM:
-    """Build a single ChatLiteLLM covering all 8 providers.
+    """Build a ChatLiteLLM covering all 8 providers.
 
     Provider-specific quirks (Azure 3-way dispatch, Anthropic max_tokens,
     LMStudio dummy api_key + URL normalization, Docker localhost rewriting) are
     handled here. `litellm.drop_params=True` strips any params the target
     provider doesn't support.
+
+    `max_retries` defaults to 3 — this feeds langchain_litellm's retry decorator
+    (Timeout/APIError/APIConnectionError/RateLimitError); `agents/llm_retry.py`
+    separately retries upstream 5xx / InternalServerError.
 
     IMPORTANT: `ChatLiteLLM` only forwards its explicit Pydantic fields
     (`model`, `request_timeout`, `max_tokens`, `temperature`, `base_model`,
@@ -448,76 +386,3 @@ def _create_model_litellm(
     chat._wordllms_raw_model = model
     chat._wordllms_effort = display_effort(resolved) if resolved is not None else None
     return chat
-
-
-# --- Legacy per-provider factory dispatch -----------------------------------
-
-def _create_model_legacy(
-    provider: str,
-    model: str,
-    credentials: dict[str, Any],
-    temperature: float,
-    timeout: int | None,
-    max_retries: int,
-    reasoning_effort: str,
-) -> BaseChatModel:
-    """Original per-provider dispatch path. Tags the returned model so
-    downstream `get_provider(model)` works regardless of which path built it."""
-    if provider == "openai":
-        mod = _import_provider("openai")
-        m = mod.create_openai_model(model, credentials, temperature, timeout, max_retries, reasoning_effort)
-    elif provider == "azure":
-        mod = _import_provider("azure")
-        m = mod.create_azure_model(model, credentials, temperature, timeout, max_retries, reasoning_effort)
-    elif provider == "gemini":
-        mod = _import_provider("gemini")
-        m = mod.create_gemini_model(model, credentials, temperature, timeout, max_retries, reasoning_effort)
-    elif provider == "groq":
-        mod = _import_provider("groq")
-        m = mod.create_groq_model(model, credentials, temperature, timeout, max_retries)
-    elif provider == "ollama":
-        mod = _import_provider("ollama")
-        m = mod.create_ollama_model(model, credentials, temperature, timeout, max_retries)
-    elif provider == "lmstudio":
-        mod = _import_provider("lmstudio")
-        m = mod.create_lmstudio_model(model, credentials, temperature, timeout, max_retries)
-    elif provider == "anthropic":
-        mod = _import_provider("anthropic")
-        m = mod.create_anthropic_model(model, credentials, temperature, timeout, max_retries, reasoning_effort)
-    elif provider == "togetherai":
-        mod = _import_provider("togetherai")
-        m = mod.create_togetherai_model(model, credentials, temperature, timeout, max_retries)
-    else:
-        raise ValueError(f"Unknown provider: {provider}")
-
-    return _tag_legacy(m, provider, model)
-
-
-def create_model(
-    provider: Literal["openai", "azure", "gemini", "groq", "ollama", "lmstudio", "anthropic", "togetherai"],
-    model: str,
-    credentials: dict[str, Any],
-    temperature: float = 1.0,
-    timeout: int | None = None,
-    max_retries: int = 3,
-    reasoning_effort: str = "medium",
-) -> BaseChatModel:
-    """Factory function to create a chat model based on provider.
-
-    Phase A: dispatches on env var `WORDLLMS_USE_LITELLM=1` to the new
-    ChatLiteLLM-based factory. Default (unset/0) keeps the legacy per-provider
-    code path intact for safe rollout.
-
-    `max_retries` defaults to 3 -- no call site should assume an LLM call
-    succeeds on the first try. This only feeds langchain_litellm's own retry
-    decorator, which covers Timeout/APIError/APIConnectionError/RateLimitError;
-    it does NOT cover litellm.InternalServerError (e.g. upstream 500s), so
-    `agents/llm_retry.py`'s wrappers separately retry on that class of error.
-    """
-    if _USE_LITELLM:
-        return _create_model_litellm(
-            provider, model, credentials, temperature, timeout, max_retries, reasoning_effort
-        )
-    return _create_model_legacy(
-        provider, model, credentials, temperature, timeout, max_retries, reasoning_effort
-    )
